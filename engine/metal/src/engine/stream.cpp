@@ -642,8 +642,18 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         uint64_t pinned = 0;
         int failed = 0;
         for (const auto& c : chunks_) {
-            if (mlock(c.ptr, c.bytes) == 0) pinned += c.bytes;
-            else ++failed;
+            if (mlock(c.ptr, c.bytes) == 0) { pinned += c.bytes; continue; }
+            // Retry in 64 MiB stripes after a brief yield so macOS VM reclamation can finish after a restart.
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (mlock(c.ptr, c.bytes) == 0) { pinned += c.bytes; continue; }
+            constexpr size_t kStripe = 64ull << 20;
+            bool any_fail = false;
+            for (size_t off = 0; off < c.bytes; off += kStripe) {
+                const size_t len = std::min(kStripe, c.bytes - off);
+                if (mlock((uint8_t*) c.ptr + off, len) == 0) pinned += len;
+                else any_fail = true;
+            }
+            if (any_fail) ++failed;
         }
         if (wire_steps)
             std::fprintf(stderr, "strata metal stream: the arena wired (mlock) step by step as it filled: %.1f GB in %.0f ms during the "
@@ -869,6 +879,7 @@ void ExpertStream::finish_layer() {
 // A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
 // (state 3) while a prompt runs (hold_region), and are ordinary slots again for decoding.
 uint8_t* ExpertStream::region(uint64_t bytes) {
+    if (env_int("STRATA_METAL_PROMPT_STANDALONE", 0) != 0) return standalone_region(bytes);
     for (int c = (int) chunks_.size() - 1; c >= 0; --c) {
         if (chunks_[(size_t) c].bytes < bytes + (64ull << 20)) continue;
         uint8_t* end = chunks_[(size_t) c].as<uint8_t>() + chunks_[(size_t) c].bytes;
@@ -908,14 +919,19 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
     region_slots_.clear();
     region_ = (uint8_t*) m;
     region_bytes_ = 0;   // fresh zero pages; nothing in the arena to empty
-    std::fprintf(stderr, "strata metal stream: the arena is small: the prompt's %.2f GB of buffers are their own "
-                         "allocation, not a region of its slots\n", bytes / 1e9);
+    standalone_bytes_ = sz;
+    std::fprintf(stderr, "strata metal stream: standalone prompt buffers %.2f GB (0 arena slots stolen, reclaimed after prompt)\n",
+                 bytes / 1e9);
     return region_;
 }
 
 void ExpertStream::hold_region(bool hold) {
     std::unique_lock<std::mutex> g(mu_);
     if (hold) {
+#ifdef MADV_FREE_REUSE
+        if (standalone_bytes_ > 0 && region_ != nullptr)
+            ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE_REUSE);
+#endif
         // nothing may be reading into those slots: the queued read-aheads are dropped, the running ones waited for
         std::vector<int> drop;
         for (const Job& j : pre_q_)
@@ -939,6 +955,13 @@ void ExpertStream::hold_region(bool hold) {
         for (int s : region_slots_) {
             slots_[(size_t) s].state = 0;
             if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
+        }
+        if (standalone_bytes_ > 0 && region_ != nullptr) {
+#ifdef MADV_FREE_REUSABLE
+            ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE_REUSABLE);
+#else
+            ::madvise(region_, (size_t) standalone_bytes_, MADV_FREE);
+#endif
         }
     }
 }

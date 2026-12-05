@@ -220,6 +220,7 @@ private:
     std::vector<int> region_slots_;
     uint8_t* region_ = nullptr;
     uint64_t region_bytes_ = 0;
+    uint64_t standalone_bytes_ = 0;   // > 0 when region_ is a standalone mmap (reclaimed via madvise on hold_region(false))
     std::vector<uint32_t> code_;      // slot -> its smap value (chunk << 28 | page)
     std::vector<uint8_t*> host_;      // slot -> its CPU address
     mtl::Buffer smap_;
