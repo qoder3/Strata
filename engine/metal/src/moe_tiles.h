@@ -33,6 +33,25 @@ inline MoeTile dn2_tile(int t) {
     return {t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q5_0 || t == ref::Q8_0 ? "_16_64_32_2" : "_16_64_16_2", 64};
 }
 
+// the v2-ragged (M4-native, MS=4) tiles: up to 4 16-row subtiles of one expert share a single TG weight dequant
+// per K step (with a fused 64 x TN fast path when nsub == 4).  Returns {nullptr, 0, 0, 0} for unsupported types.
+struct MoeTileR { const char* name; int tn; int tk; int sg; };
+
+inline MoeTileR gu2r_tile(int t) {
+    if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return {"_4_32_128_4", 32, 128, 4};
+    if (t == ref::IQ4_XS || t == ref::Q8_0 || t == ref::Q3_K || t == ref::Q2_K || t == ref::IQ3_S)
+        return {"_4_64_32_4", 64, 32, 4};
+    return {nullptr, 0, 0, 0};
+}
+inline MoeTileR dn2r_tile(int t) {
+    if (t == ref::Q4_K) return {"_4_64_64_2", 64, 64, 2};
+    if (t == ref::Q5_K || t == ref::Q6_K) return {"_4_32_128_4", 32, 128, 4};
+    if (t == ref::IQ4_XS || t == ref::Q2_K || t == ref::Q3_K || t == ref::IQ3_S ||
+        t == ref::Q8_0 || t == ref::Q5_0 || t == ref::Q5_1 || t == ref::IQ4_NL)
+        return {"_4_64_32_4", 64, 32, 4};
+    return {nullptr, 0, 0, 0};
+}
+
 // the v3 (M5, COOP_K4) tiles: the gate/up GEMM covers SG simdgroups per threadgroup on top of TN columns, the down
 // GEMM DSG
 constexpr int GU3_TN = 32, GU3_SG = 4;    // mm_gu3_<type>_16_32_32_4

@@ -245,7 +245,6 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
     threadgroup float sp[4][16 * QCH];
     threadgroup half p[16 * QCH];
     threadgroup int cid[QCH];
-    threadgroup float vs[QCH];
     threadgroup float fac[16], lsum[16], mrun[16];
     const int g = int(tg.x), t = int(tg.y);
     const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
@@ -258,18 +257,21 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ((device half*)qh + (uint(t) * QH + g * HPG) * QD,
                                                                dextents<int32_t, 2>(QD, HPG));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(QCH, 16));
-    auto rv = opO.template get_right_input_cooperative_tensor<half, half, float>();
+    threadgroup half* kv_tg = (threadgroup half*)&sp[sg][0];   // 4096 B = 64 x 32 half per simdgroup (reuses sp[sg] when idle)
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tK(kv_tg, dextents<int32_t, 2>(32, QCH));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tV(kv_tg, dextents<int32_t, 2>(32, 64));
     auto tPh = tP.template slice<32, 16>(0, 0);
-    auto acc = opO.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
-                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();
+    auto acc = opO.template get_destination_cooperative_tensor<decltype(tPh), decltype(tV), float>();
     // (a second destination tensor, not a copy of acc: the MetalPerformancePrimitives headers of macOS 26.3 cannot copy a
     // cooperative tensor - "cannot initialize a parameter of type 'void *' with an rvalue of type 'const void *'", #2323;
     // tot is zeroed right below, so the copy was only there for its type)
-    auto tot = opO.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>,
-                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(rv)>, float>();   // the running output; acc takes one chunk (fresh each chunk: on the M4 a run does not accumulate
+    auto tot = opO.template get_destination_cooperative_tensor<decltype(tPh), decltype(tV), float>();   // the running output; acc takes one chunk (fresh each chunk: on the M4 a run does not accumulate
                       // into elements rescaled in place)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) tot[i] = 0.0f;
+    // Zero unused head rows [HPG..15] of p once up front (never modified inside the chunk loop)
+    for (int it = tid; it < (16 - HPG) * QCH; it += 128) p[HPG * QCH + it] = half(0.0h);
+    if (tid >= HPG && tid < 16) fac[tid] = 0.0f;
     const int d0 = sg * 64;
     for (int ch = 0; ch < nch; ++ch) {
         const int c0 = ch * QCH, nc = min(QCH, int(width) - c0);
@@ -277,85 +279,87 @@ kernel void qsa_flash(device const half* qh [[buffer(0)]], device const char* kq
         if (tid < QCH) {
             const int id = tid < nc ? ids[t * QBUDGET + c0 + tid] : -1;
             cid[tid] = id;
-            vs[tid] = id >= 0 ? float(vsc[(uint(id) * QKV + g) * 4 + sg * 0]) : 0.0f;   // (per-simdgroup scale below)
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // S partial over this simdgroup's 64 dims
+        // S partial over this simdgroup's 64 dims: TG-staged char4 K (2 cells/lane; reads cid & ksc once per chunk)
         {
-            auto rk = opS.template get_right_input_cooperative_tensor<half, half, float>();
+            const int id0 = cid[lane], id1 = cid[lane + 32];
+            const uint row0 = uint(max(id0, 0)) * QKV + g;
+            const uint row1 = uint(max(id1, 0)) * QKV + g;
+            const float sc0 = id0 >= 0 ? float(ksc[row0 * 4 + sg]) : 0.0f;
+            const float sc1 = id1 >= 0 ? float(ksc[row1 * 4 + sg]) : 0.0f;
             auto tA = tQ.template slice<32, 16>(d0, 0);
-            auto s = opS.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(tA)>,
-                                                                     __tensor_ops_detail::__remove_addrspace_t<decltype(rk)>, float>();
+            auto s = opS.template get_destination_cooperative_tensor<decltype(tA), decltype(tK), float>();
             for (uint16_t i = 0; i < s.get_capacity(); ++i)
                 if (s.is_valid_element(i)) s[i] = 0.0f;
             for (int k0 = d0; k0 < d0 + 64; k0 += 32) {
-                if (!coop_k4) {
-                    for (uint16_t i = 0; i < rk.get_capacity(); ++i) {
-                        const auto ix = rk.get_multidimensional_index(i);
-                        const int k = k0 + ix[0], id = cid[ix[1]];
-                        const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in qsa_attn_mm
-                        const float v = float(kq[row * QD + k]) * float(ksc[row * 4 + (k >> 6)]);
-                        rk[i] = id >= 0 ? half(v) : half(0.0f);
-                    }
-                } else
-#pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
-                    const auto ix = rk.get_multidimensional_index(i);
-                    const int k = k0 + ix[0], c = ix[1], id = cid[c];
-                    half4 w = half4(0.0h);
-                    if (id >= 0) {
-                        const uint row = uint(id) * QKV + g;
-                        const char4 q4 = *(device const char4*)(kq + row * QD + k);
-                        w = half4(float4(q4) * float(ksc[row * 4 + (k >> 6)]));
-                    }
-                    rk[i] = w.x; rk[i + 1] = w.y; rk[i + 2] = w.z; rk[i + 3] = w.w;
+                device const char4* kp0 = (device const char4*)(kq + row0 * QD + k0);
+                device const char4* kp1 = (device const char4*)(kq + row1 * QD + k0);
+                threadgroup half4* dst0 = (threadgroup half4*)(kv_tg + lane * 32);
+                threadgroup half4* dst1 = (threadgroup half4*)(kv_tg + (lane + 32) * 32);
+                if (id0 >= 0) {
+                    for (int j = 0; j < 8; ++j) dst0[j] = half4(float4(kp0[j]) * sc0);
+                } else {
+                    for (int j = 0; j < 8; ++j) dst0[j] = half4(0.0h);
                 }
+                if (id1 >= 0) {
+                    for (int j = 0; j < 8; ++j) dst1[j] = half4(float4(kp1[j]) * sc1);
+                } else {
+                    for (int j = 0; j < 8; ++j) dst1[j] = half4(0.0h);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
                 tA = tQ.template slice<32, 16>(k0, 0);
-                opS.run(tA, rk, s);
+                opS.run(tA, tK, s);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
             tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp[sg], dextents<int32_t, 2>(QCH, 16));
             s.store(tS);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // online softmax per head row: simdgroup 0, lane = row
-        if (sg == 0 && lane < 16) {
-            if (lane < HPG) {
-                float m = mrun[lane];
-                for (int c = 0; c < nc; ++c) {
-                    const int q = lane * QCH + c;
-                    m = max(m, (((sp[0][q] + sp[1][q]) + (sp[2][q] + sp[3][q])) * 0.0625f));
-                }
-                const float f = exp(mrun[lane] - m);
-                float l = lsum[lane] * f;
-                for (int c = 0; c < QCH; ++c) {
-                    const int q = lane * QCH + c;
-                    const float e = c < nc ? exp(((sp[0][q] + sp[1][q]) + (sp[2][q] + sp[3][q])) * 0.0625f - m) : 0.0f;
-                    l += e;
-                    p[q] = half(e);
-                }
-                mrun[lane] = m;
-                lsum[lane] = l;
-                fac[lane] = f;
-            } else {
-                for (int c = 0; c < QCH; ++c) p[lane * QCH + c] = half(0.0f);
-                fac[lane] = 0.0f;
+        // 32-lane SIMD parallel online softmax across all 4 simdgroups (2 cells/lane)
+        for (int h = sg; h < HPG; h += 4) {
+            const int q0 = h * QCH + lane;
+            const int q1 = q0 + 32;
+            const float s0 = lane < nc ? (((sp[0][q0] + sp[1][q0]) + (sp[2][q0] + sp[3][q0])) * 0.0625f) : -INFINITY;
+            const float s1 = (lane + 32) < nc ? (((sp[0][q1] + sp[1][q1]) + (sp[2][q1] + sp[3][q1])) * 0.0625f) : -INFINITY;
+            const float mc = simd_max(max(s0, s1));
+            const float m = max(mrun[h], mc);
+            const float e0 = lane < nc ? exp(s0 - m) : 0.0f;
+            const float e1 = (lane + 32) < nc ? exp(s1 - m) : 0.0f;
+            p[q0] = half(e0);
+            p[q1] = half(e1);
+            const float lc = simd_sum(e0 + e1);
+            if (lane == 0) {
+                const float f = exp(mrun[h] - m);
+                lsum[h] = lsum[h] * f + lc;
+                mrun[h] = m;
+                fac[h] = f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // rescale this simdgroup's accumulator rows, then acc += P V over its 64 dims
+        // rescale this simdgroup's accumulator rows, then acc += P V over its 64 dims (TG-staged char4 V)
         for (uint16_t i = 0; i < acc.get_capacity(); ++i)
             if (acc.is_valid_element(i)) acc[i] = 0.0f;
         for (int c0 = 0; c0 < QCH; c0 += 32) {   // K = 32 cells a run (K = 64 is wrong on the M4)
-#pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < rv.get_capacity(); ++i) {
-                const auto ix = rv.get_multidimensional_index(i);   // (cell, dim)
-                const int c = c0 + ix[0], d = d0 + ix[1], id = cid[c];
-                const uint row = uint(max(id, 0)) * QKV + g;   // clamped, as in qsa_attn_mm
-                const float v = float(vq[row * QD + d]) * float(vsc[row * 4 + sg]);
-                rv[i] = id >= 0 ? half(v) : half(0.0f);
+            const int id = cid[c0 + lane];
+            if (id >= 0) {
+                const uint row = uint(id) * QKV + g;
+                const float sc = float(vsc[row * 4 + sg]);
+                device const char* vp = vq + row * QD + d0;
+                for (int j = 0; j < 64; j += 4) {
+                    const char4 v4 = *(device const char4*)(vp + j);
+                    kv_tg[(j + 0) * 32 + lane] = half(float(v4.x) * sc);
+                    kv_tg[(j + 1) * 32 + lane] = half(float(v4.y) * sc);
+                    kv_tg[(j + 2) * 32 + lane] = half(float(v4.z) * sc);
+                    kv_tg[(j + 3) * 32 + lane] = half(float(v4.w) * sc);
+                }
+            } else {
+                for (int d = 0; d < 64; ++d) kv_tg[d * 32 + lane] = half(0.0h);
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             tPh = tP.template slice<32, 16>(c0, 0);
-            opO.run(tPh, rv, acc);
+            opO.run(tPh, tV, acc);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint16_t i = 0; i < acc.get_capacity(); ++i)
             if (acc.is_valid_element(i)) tot[i] = fma(tot[i], fac[acc.get_multidimensional_index(i)[1]], acc[i]);

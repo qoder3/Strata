@@ -109,6 +109,24 @@ int main() {
     check(moe_grid_x(N, DN3_TN, DN3_SG) == 20 && N % (DN3_TN * DN3_SG) == 0,
           "a v3 down grid is 2560 / (64 * 2) = 20 and covers n_embd");
 
+    // the v2-ragged (M4, MS=4) tiles: name fields (MS, TN, TK, SG) must agree with struct fields and divide shapes
+    for (const auto& e : types) {
+        const MoeTileR gr = gu2r_tile(e.t), dr = dn2r_tile(e.t);
+        int f[4];
+        if (gr.name) {
+            char what[160];
+            std::snprintf(what, sizeof(what), "%s: gu2r %s parses back and divides NFF=%d, N=%d", e.n, gr.name, NFF, N);
+            check(parse_tile_name(gr.name, f) && f[0] == 4 && f[1] == gr.tn && f[2] == gr.tk && f[3] == gr.sg &&
+                      NFF % gr.tn == 0 && N % gr.tk == 0, what);
+        }
+        if (dr.name) {
+            char what[160];
+            std::snprintf(what, sizeof(what), "%s: dn2r %s parses back and divides N=%d, NFF=%d", e.n, dr.name, N, NFF);
+            check(parse_tile_name(dr.name, f) && f[0] == 4 && f[1] == dr.tn && f[2] == dr.tk && f[3] == dr.sg &&
+                      N % dr.tn == 0 && NFF % dr.tk == 0, what);
+        }
+    }
+
     std::printf("\n%s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
