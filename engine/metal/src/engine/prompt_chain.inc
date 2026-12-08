@@ -423,19 +423,24 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
         } else {
             const int qi = loop_qi(l);
+            const bool qonly = loop_qsa_qonly();
             dq(T(bl + "attn_q.weight"), b.Wq);
-            dq(T(bl + "attn_k.weight"), b.Wk);
-            dq(T(bl + "attn_v.weight"), b.Wv);
+            if (!qonly) {
+                dq(T(bl + "attn_k.weight"), b.Wk);
+                dq(T(bl + "attn_v.weight"), b.Wv);
+                dq(T(bl + "indexer.k_proj.weight"), b.Wik);
+            }
             dq(T(bl + "indexer.q_proj.weight"), b.Wiq);
-            dq(T(bl + "indexer.k_proj.weight"), b.Wik);
             dq(T(bl + "attn_output.weight"), b.Wout);
             gemm(b.mixh, b.Wq, b.qfull, nT, G_QFULL, N);
-            gemm(b.mixh, b.Wk, b.kcur, nT, G_KV, N);
-            gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N);
+            if (!qonly) {
+                gemm(b.mixh, b.Wk, b.kcur, nT, G_KV, N);
+                gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N);
+                gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
+            }
             gemm(b.mixh, b.Wiq, b.iqr, nT, G_IQR, N);
-            gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) nT, eps_};
-            D(P_(b.lqsa, "qsa_prep", qsa_c(), qsa_k()),
+            D(P_(b.lqsa, "qsa_prep", qsa_c(false, qonly), qsa_k(false, qonly)),
               {mtl::Arg::B(b.qfull), mtl::Arg::B(b.kcur), mtl::Arg::B(b.vcur), mtl::Arg::B(b.iqr), mtl::Arg::B(b.ikr),
                mtl::Arg::B(W_, T(bl + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(bl + "attn_k_norm.weight").offset),
                mtl::Arg::B(W_, T(bl + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, T(bl + "indexer.k_norm.weight").offset),

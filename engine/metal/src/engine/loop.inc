@@ -453,7 +453,9 @@ int Window::loop_gdn_slots_for(int passes) const {
     return (!lp_ || passes <= 1) ? G_NGDN : G_NGDN + (std::min(passes, lp_->T) - 1) * lp_->ngc;
 }
 int Window::loop_qsa_slots_for(int passes) const {
-    return (!lp_ || passes <= 1) ? (G_NL / G_QI) : (G_NL / G_QI) + (std::min(passes, lp_->T) - 1) * lp_->nqc;
+    if (!lp_ || passes <= 1 || loop_share_qsa_ == 1) return G_NL / G_QI;
+    if (loop_share_qsa_ == 2) return G_NL / G_QI + lp_->nqc;
+    return G_NL / G_QI + (std::min(passes, lp_->T) - 1) * lp_->nqc;
 }
 int Window::active_loop_passes() const {
     if (!lp_) return 1;
@@ -613,10 +615,24 @@ int Window::loop_gi(int l) const {
 }
 int Window::loop_qi(int l) const {
     const int base = l / G_QI;
-    if (!lp_ || pass_ == 0) return base;
+    if (!lp_ || pass_ == 0 || loop_share_qsa_ == 1) return base;
+    const int eff_p = (loop_share_qsa_ == 2) ? 1 : pass_;
     int r = 0;
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI == G_QI - 1;
-    return G_NL / G_QI + (pass_ - 1) * lp_->nqc + r;
+    return G_NL / G_QI + (eff_p - 1) * lp_->nqc + r;
+}
+int Window::loop_core_q_idx(int l) const {
+    if (!lp_ || l < lp_->core_start || l >= lp_->core_end || l % G_QI != G_QI - 1) return -1;
+    int r = 0;
+    for (int k = lp_->core_start; k < l; ++k) r += (k % G_QI == G_QI - 1);
+    return r;
+}
+int Window::loop_core_q_idx_from_qi(int qi) const {
+    if (!lp_ || qi < 0 || qi >= G_NL / G_QI) return -1;
+    return loop_core_q_idx(qi * G_QI + G_QI - 1);
+}
+bool Window::loop_qsa_qonly() const {
+    return (loop_share_qsa_ == 1 && pass_ >= 1) || (loop_share_qsa_ == 2 && pass_ >= 2);
 }
 bool Window::loop_tap_here(int l) const {
     const int eff_T = (adaptive_t1_ || prefill_t1_now_) ? 1 : active_loop_passes();
@@ -644,6 +660,7 @@ void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
             } else {
                 pass_ = 0; const int q0 = loop_qi(l);
                 pass_ = p; const int qd = loop_qi(l);
+                if (qd == q0 || (loop_share_qsa_ == 2 && p > 1)) continue;
                 std::memcpy(tail_[(size_t) qd].ptr, tail_[(size_t) q0].ptr, TAIL_B);
                 std::memcpy(dead_[(size_t) qd].ptr, dead_[(size_t) q0].ptr, DEAD_B);
                 std::memcpy((uint8_t*) pooled_[(size_t) qd].ptr + p_off, (const uint8_t*) pooled_[(size_t) q0].ptr + p_off, p_bytes);
@@ -664,7 +681,11 @@ void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
     }
     pass_ = saved_pass;
 }
-int Window::loop_extra_qsa() const { return lp_ ? (lp_->T - 1) * lp_->nqc : 0; }
+int Window::loop_extra_qsa() const {
+    if (!lp_ || lp_->T <= 1 || loop_share_qsa_ == 1) return 0;
+    if (loop_share_qsa_ == 2) return lp_->nqc;
+    return (lp_->T - 1) * lp_->nqc;
+}
 // every GDN state slot with the physical layer whose weights it runs (fold, the slot lists)
 std::vector<std::pair<int, int>> Window::gdn_slots() const {
     std::vector<std::pair<int, int>> v;

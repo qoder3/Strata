@@ -74,6 +74,10 @@ constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
 // buffer 22 of qsa_prep is wmap[t] = physical hot-pool cell index for token t's K/V write.
 constant bool QSA_PAGED_C [[function_constant(26)]];
 constant bool qsa_paged = is_function_constant_defined(QSA_PAGED_C) && QSA_PAGED_C;
+// QSA_QONLY (function constant 27): Cross-Loop QSA Sharing (STRATA_METAL_LOOP_SHARE_QSA=1|2).
+// Prepare only Q (qcur) and indexer Q (qidx); skip writing K/V/scales/tail/dead/pooled so shared pass-0/1 KV stays untouched.
+constant bool QSA_QONLY_C [[function_constant(27)]];
+constant bool qsa_qonly = is_function_constant_defined(QSA_QONLY_C) && QSA_QONLY_C;
 constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
 #ifdef STRATA_IDX_F16
@@ -203,6 +207,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     threadgroup float amax[8];
     const int r = int(tg.x);
     if (r == QSA_KEYS_ROW) {
+        if (qsa_qonly) return;
         // the indexer keys, every window token in order (only threadgroup (32, 0) works)
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
@@ -256,6 +261,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
 #endif
         qcur[(t * QH + r) * QD + tid] = o;
     } else if (r < QH + 2 * QKV) {
+        if (qsa_qonly) return;
         const bool isv = r >= QH + QKV;
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];

@@ -267,7 +267,7 @@ class Window {
 public:
     bool init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1, int max_t,
               int64_t max_cells, std::string& err);
-    bool run(int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
+    bool run(int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err, bool is_decode = true);
     bool commit(int n_keep, std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     // The request's sampling for the head rows of the windows that follow (sample.metal): null = greedy, the in-graph argmax.  `hist` is the penalty
@@ -452,6 +452,9 @@ private:
     void loop_clone_pass0_state(int64_t pos0, int Tn);
     int loop_gi(int l) const;
     int loop_qi(int l) const;
+    int loop_core_q_idx(int l) const;
+    int loop_core_q_idx_from_qi(int qi) const;
+    bool loop_qsa_qonly() const;
     std::vector<std::pair<int, int>> gdn_slots() const;
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
     int loop_gdn_slots_for(int passes) const;
@@ -547,6 +550,9 @@ private:
     bool kv_v4_ = false; // K8V4 mode: int8 K + 4-bit V (auto on for >=200K contexts, or STRATA_METAL_KV_V4=1)
     bool kv_k4_ = false; // FWHT K4V4 mode: 256-pt Walsh-Hadamard + 4-bit K & V (per-32 fp16 scales), STRATA_METAL_KV_K4=1
     bool idx_f16_ = false; // FP16 QSA indexer pooled keys (STRATA_METAL_IDX_FP16=1): 2x smaller & faster at 256K-1M
+    int loop_share_qsa_ = 0; // STRATA_METAL_LOOP_SHARE_QSA=1 (p1/p2 share p0 KV, 10 QSA) | 2 (p2 shares p1 KV, 14 QSA)
+    bool loop_share_qids_ = false; // STRATA_METAL_LOOP_SHARE_QIDS=1: reuse pass-0 resolved qids on pass 1..T-1
+    mtl::Buffer qids_core_; // [4][MAXT][G_BUD] int32: pass-0 selected/resolved block IDs for core QSA layers
     std::unique_ptr<MFlashKv> kv_ssd_; // MFlashKV SSD-tiered QSA KV (STRATA_METAL_KV_SSD=1)
     mtl::Buffer kv_wmap_, kv_wmap_pg_;
     int64_t kv_pos0_ = 0;
@@ -651,7 +657,9 @@ private:
     bool stream_ = false, st_pred_ = false;
     bool split_moe_ = false;               // STRATA_METAL_SPLIT_MOE=1 (default on): resident + shared expert overlap SSD reads
     float tail_skip_ = 0.0f;               // STRATA_METAL_TAIL_SKIP=tau (default 0 = off): skip missed tail experts with w < tau
-    float tail_keep_min_ = 0.85f;          // STRATA_METAL_TAIL_KEEP_MIN: minimum resident weight sum to allow tail skip
+    float tail_keep_min_ = 0.85f;          // STRATA_METAL_TAIL_KEEP_MIN: minimum kept weight sum to allow tail/MoE-Spec skip
+    int tail_skip_min_row_ = 0;            // STRATA_METAL_TAIL_SKIP_MIN_ROW: protect rows < min_row (1 = row 0 lossless)
+    int moe_spec_miss_cap_ = -1;           // STRATA_METAL_MOE_SPEC_MISS_CAP=B (>=0): opt-in cap on extra SSD misses for spec rows t>=1
     uint64_t tail_skipped_ = 0;            // cumulative missed tail experts skipped
     mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
     std::vector<uint8_t> emask_host_;
@@ -685,8 +693,8 @@ public:
         if (!st_) return;
         st_->report(f);
         if (tail_skipped_ > 0)
-            std::fprintf(f, "stream tail-skip        %llu missed tail experts skipped (tau=%.3f, min_res=%.2f)\n",
-                         (unsigned long long) tail_skipped_, tail_skip_, tail_keep_min_);
+            std::fprintf(f, "stream tail-skip        %llu missed tail experts skipped (tau=%.3f, min_res=%.2f, min_row=%d, cap=%d)\n",
+                         (unsigned long long) tail_skipped_, tail_skip_, tail_keep_min_, tail_skip_min_row_, moe_spec_miss_cap_);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -733,7 +741,9 @@ public:
         const int8_t role = (run_cut_role_ && (size_t) s < run_cut_role_->size()) ? (*run_cut_role_)[(size_t) s] : 0;
         if (role == 3) {
             const int qi = (run_cut_l_ && (size_t) s < run_cut_l_->size()) ? (*run_cut_l_)[(size_t) s] : 0;
-            kv_ssd_->resolve_qids(qi, seg_T_, kv_pos0_, qids_.as<int32_t>(), G_BUD, !kv_sel_, false);
+            const int cq = loop_share_qids_ ? loop_core_q_idx_from_qi(qi) : -1;
+            int32_t* qdst = (cq >= 0 && qids_core_.ptr) ? (qids_core_.as<int32_t>() + (size_t) cq * MAXT * G_BUD) : qids_.as<int32_t>();
+            kv_ssd_->resolve_qids(qi, seg_T_, kv_pos0_, qdst, G_BUD, !kv_sel_, false);
             return;
         }
         if (role == 2) {
@@ -761,10 +771,88 @@ public:
         int32_t eff_ids[MAXT * 16];
         float eff_wts[MAXT * 16];
         bool skipped[MAXT * 16] = {};
-        int first_res_k[MAXT];
+        int first_kept_k[MAXT];
+        for (int t = 0; t < T && t < MAXT; ++t) first_kept_k[t] = -1;
         for (int i = 0; i < N_ent; ++i) { eff_ids[i] = raw_ids[i]; eff_wts[i] = raw_wts[i]; }
-        if (tail_skip_ > 0.0f && T <= MAXT) {
-            for (int t = 0; t < T; ++t) {
+        const bool do_moespec = (moe_spec_miss_cap_ >= 0 && T >= 2 && T <= MAXT);
+        if (do_moespec) {
+            // SSD-aware MoE-Spec: row 0 (guaranteed token) is ALWAYS 100% lossless; resident experts are always free;
+            // extra SSD misses appearing only in speculative rows t >= 1 are capped to top-B by aggregate routing weight.
+            int row0_miss[16]; int n_r0 = 0;
+            for (int k = 0; k < K; ++k) {
+                const int e = raw_ids[k];
+                if (e >= 0 && st_->slot_of(l, e) < 0) {
+                    bool dup = false;
+                    for (int j = 0; j < n_r0; ++j) if (row0_miss[j] == e) { dup = true; break; }
+                    if (!dup) row0_miss[n_r0++] = e;
+                }
+            }
+            int cand_e[MAXT * 16];
+            float cand_w[MAXT * 16];
+            int n_cand = 0;
+            for (int t = 1; t < T; ++t) {
+                for (int k = 0; k < K; ++k) {
+                    const int idx = t * K + k;
+                    const int e = raw_ids[idx];
+                    if (e < 0 || st_->slot_of(l, e) >= 0) continue;
+                    bool in_r0 = false;
+                    for (int j = 0; j < n_r0; ++j) if (row0_miss[j] == e) { in_r0 = true; break; }
+                    if (in_r0) continue;
+                    int pos = -1;
+                    for (int j = 0; j < n_cand; ++j) if (cand_e[j] == e) { pos = j; break; }
+                    if (pos < 0) { cand_e[n_cand] = e; cand_w[n_cand] = raw_wts[idx]; ++n_cand; }
+                    else cand_w[pos] += raw_wts[idx];
+                }
+            }
+            // Select top moe_spec_miss_cap_ candidates by aggregate routing weight across rows 1..T-1
+            bool cand_keep[MAXT * 16] = {};
+            const int allow = std::min(moe_spec_miss_cap_, n_cand);
+            for (int c = 0; c < allow; ++c) {
+                int best = -1;
+                for (int j = 0; j < n_cand; ++j)
+                    if (!cand_keep[j] && (best < 0 || cand_w[j] > cand_w[best])) best = j;
+                if (best >= 0) cand_keep[best] = true;
+            }
+            auto is_allowed_miss = [&](int e) -> bool {
+                for (int j = 0; j < n_r0; ++j) if (row0_miss[j] == e) return true;
+                for (int j = 0; j < n_cand; ++j) if (cand_e[j] == e) return cand_keep[j];
+                return true;
+            };
+            for (int t = 1; t < T; ++t) {
+                float keep_sum = 0.0f;
+                int fk = -1;
+                for (int k = 0; k < K; ++k) {
+                    const int idx = t * K + k;
+                    const int e = raw_ids[idx];
+                    const bool res = (e >= 0 && st_->slot_of(l, e) >= 0);
+                    if (res || (e >= 0 && is_allowed_miss(e))) {
+                        keep_sum += raw_wts[idx];
+                        if (fk < 0 || (res && st_->slot_of(l, raw_ids[t * K + fk]) < 0)) fk = k;
+                    }
+                }
+                first_kept_k[t] = fk;
+                if (fk >= 0 && keep_sum >= tail_keep_min_) {
+                    int n_skip = 0;
+                    for (int k = 0; k < K; ++k) {
+                        const int idx = t * K + k;
+                        const int e = raw_ids[idx];
+                        if (e >= 0 && st_->slot_of(l, e) < 0 && !is_allowed_miss(e)) {
+                            skipped[idx] = true;
+                            eff_ids[idx] = -1;
+                            ++n_skip;
+                            ++tail_skipped_;
+                        }
+                    }
+                    if (n_skip > 0 && keep_sum > 1e-6f) {
+                        const float inv = 1.0f / keep_sum;
+                        for (int k = 0; k < K; ++k)
+                            if (!skipped[t * K + k]) eff_wts[t * K + k] = raw_wts[t * K + k] * inv;
+                        eff_wts[t * K + fk] /= (float) (1 + n_skip);
+                    }
+                }
+            }
+        } else if (tail_skip_ > 0.0f && T <= MAXT) {
+            for (int t = tail_skip_min_row_; t < T; ++t) {
                 float res_sum = 0.0f;
                 int fk = -1;
                 for (int k = 0; k < K; ++k) {
@@ -774,7 +862,7 @@ public:
                         if (fk < 0) fk = k;
                     }
                 }
-                first_res_k[t] = fk;
+                first_kept_k[t] = fk;
                 if (fk >= 0 && res_sum >= tail_keep_min_) {
                     float kept_sum = 0.0f;
                     int n_skip = 0;
@@ -794,8 +882,6 @@ public:
                         const float inv = 1.0f / kept_sum;
                         for (int k = 0; k < K; ++k)
                             if (!skipped[t * K + k]) eff_wts[t * K + k] = raw_wts[t * K + k] * inv;
-                        // Pointing all n_skip skipped slots to first_res_k adds ye[fk] (1 + n_skip) times in moe_combine;
-                        // dividing its weight by (1 + n_skip) yields the exact renormalized sum with zero stale ye_ reads.
                         eff_wts[t * K + fk] /= (float) (1 + n_skip);
                     }
                 }
@@ -851,10 +937,10 @@ public:
         pb[P_NG] = nb;
         pb[P_IGU] = gx_gu; pb[P_IGU + 1] = nb; pb[P_IGU + 2] = 1;
         pb[P_IDN] = gx_dn; pb[P_IDN + 1] = nb; pb[P_IDN + 2] = 1;
-        if (tail_skip_ > 0.0f && T <= MAXT) {
+        if ((do_moespec || tail_skip_ > 0.0f) && T <= MAXT) {
             for (int t = 0; t < T; ++t)
                 for (int k = 0; k < K; ++k)
-                    if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_res_k[t]];
+                    if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_kept_k[t]];
         }
     }
 private:
@@ -998,16 +1084,18 @@ private:
         const int32_t* src = live != nullptr && live->mrope.bytes > 0 ? live->mrope.as<int32_t>() : g_mrope_host;
         if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, src + a * 3, (size_t) (b - a) * 12);
     }
-    mtl::Constants qsa_c(bool paged = false) const {
+    mtl::Constants qsa_c(bool paged = false, bool qonly = false) const {
         mtl::Constants c;
         if (mrope_on()) c.b(24, true);
         if (paged) c.b(26, true);
+        if (qonly) c.b(27, true);
         return c;
     }
-    std::string qsa_k(bool paged = false) const {
+    std::string qsa_k(bool paged = false, bool qonly = false) const {
         std::string k = "qsa_prep";
         if (mrope_on()) k += "#mrope";
         if (paged) k += "#paged";
+        if (qonly) k += "#qonly";
         return k;
     }
     int m5_layout_ = -1;   // the M5's matmul2d layout (coop_k4), asked once: the M4's tiles differ
@@ -1230,10 +1318,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (strata::kernels::cvec().loaded()) cvec_sync_buffers();
     if (loop_adapter_wanted() && !loop_open(err)) return false;
     if (lp_) {
+        if (const char* esq = std::getenv("STRATA_METAL_LOOP_SHARE_QSA"); esq && *esq) {
+            const int m = std::atoi(esq);
+            if (m == 1 || m == 2) loop_share_qsa_ = m;
+        }
+        if (const char* esqi = std::getenv("STRATA_METAL_LOOP_SHARE_QIDS"); esqi && std::atoi(esqi) != 0 && loop_share_qsa_ == 1)
+            loop_share_qids_ = true;
+        if (loop_share_qsa_ > 0)
+            std::fprintf(stderr, "strata metal: Cross-Loop QSA Sharing ON (mode=%d -> %d QSA layers%s)\n",
+                         loop_share_qsa_, G_NL / G_QI + loop_extra_qsa(),
+                         loop_share_qids_ ? ", share_qids=1" : "");
         const char* ela = std::getenv("STRATA_METAL_LOOP_ADAPTIVE");
         loop_adaptive_ = ela && std::atoi(ela) != 0;
         if (loop_adaptive_)
-            std::fprintf(stderr, "strata metal: Phase-Adaptive Depth ON (T=%d inside <think>, T=1 after </think>)\n", loop_extra_qsa() > 0 ? (1 + loop_extra_qsa() / 4) : 1);
+            std::fprintf(stderr, "strata metal: Phase-Adaptive Depth ON (T=%d inside <think>, T=1 after </think>)\n", loop_default_passes());
         const char* ept1 = std::getenv("STRATA_METAL_LOOP_PREFILL_T1");
         loop_prefill_t1_ = ept1 && std::atoi(ept1) != 0;
         if (const char* etail = std::getenv("STRATA_METAL_LOOP_PREFILL_TAIL"); etail && std::atoll(etail) > 0) {
@@ -1256,6 +1354,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD); part_ = A(4 * (size_t) MAXT * G_QCHUNKS2 * G_QH * (G_QD + 2));
+    if (loop_share_qids_) qids_core_ = A(4 * 4 * (size_t) MAXT * G_BUD);
     cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
@@ -1373,6 +1472,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     for (int t = 0; t < MAXT; ++t)
         for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
+    if (qids_core_.ptr)
+        for (int q = 0; q < 4; ++q)
+            for (int t = 0; t < MAXT; ++t)
+                for (int c = 0; c < G_BUD; ++c)
+                    qids_core_.as<int>()[(q * MAXT + t) * G_BUD + c] = c;
     for (int l = 0; l < G_NL; ++l) {
         if (l % G_QI != G_QI - 1) {
             gst_.push_back(SV(gstBig_, GST_B, st_gst_));
@@ -1472,6 +1576,12 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
         if (const char* etk = std::getenv("STRATA_METAL_TAIL_KEEP_MIN"); etk && *etk)
             tail_keep_min_ = std::max(0.50f, std::min(0.99f, (float) std::atof(etk)));
+        if (const char* emr = std::getenv("STRATA_METAL_TAIL_SKIP_MIN_ROW"); emr && *emr)
+            tail_skip_min_row_ = std::max(0, std::min(MAXT - 1, std::atoi(emr)));
+        if (const char* emc = std::getenv("STRATA_METAL_MOE_SPEC_MISS_CAP"); emc && *emc) {
+            moe_spec_miss_cap_ = std::atoi(emc);
+            if (moe_spec_miss_cap_ >= 0) split_moe_ = true;
+        }
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
         if (st_pred_) predL_ = A(4 * (size_t) G_NL * MAXT * 512);
@@ -1805,18 +1915,27 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         }
     } else {
         const int qi = loop_qi(l);
+        const bool qonly = loop_qsa_qonly();
+        const int cq = (loop_share_qids_ && !rows_ && qids_core_.ptr) ? loop_core_q_idx(l) : -1;
+        const bool reuse_qids = (cq >= 0 && pass_ >= 1);
         gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, G_QFULL, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "attn_v.weight"), XA_, vcur_, G_KV, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
-        nb_ = true;
-        gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
+        if (!qonly) {
+            nb_ = true;
+            gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
+            nb_ = true;
+            gemv(ds, T(b + "attn_v.weight"), XA_, vcur_, G_KV, ntok);
+            nb_ = true;
+            gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
+        }
+        if (!reuse_qids) {
+            nb_ = true;
+            gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
+        }
         loop_lora(ds, l, kQsaQ, XA_.b, N, qfull_, 0, G_QFULL, ntok);
-        loop_lora(ds, l, kQsaK, XA_.b, N, kcur_, 0, G_KV, ntok);
-        loop_lora(ds, l, kQsaV, XA_.b, N, vcur_, 0, G_KV, ntok);
+        if (!qonly) {
+            loop_lora(ds, l, kQsaK, XA_.b, N, kcur_, 0, G_KV, ntok);
+            loop_lora(ds, l, kQsaV, XA_.b, N, vcur_, 0, G_KV, ntok);
+        }
         QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
         mtl::Dispatch d;
         const bool rw = rows_;   // (batch slots: pos0 is the highest row's cell, the rows have their own in rinfo_)
@@ -1831,8 +1950,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // (pictures in batch slots: each row reads its own slot's M-RoPE table in mropeBig_)
         const mtl::Constants rcm = mrope_on() ? mtl::Constants().b(30, true).b(24, true) : rc;
         const bool paged = kv_ssd_ && !rw;
+        const bool prep_paged = paged && !qonly;
         d.p = rw ? P(lqsa_, "qsa_prep", rcm, mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows")
-                 : P(lqsa_, "qsa_prep", qsa_c(paged), qsa_k(paged));
+                 : P(lqsa_, "qsa_prep", qsa_c(prep_paged, qonly), qsa_k(prep_paged, qonly));
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_), mtl::Arg::B(ikr_),
                   mtl::Arg::B(W_, T(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(b + "attn_k_norm.weight").offset),
                   mtl::Arg::B(W_, T(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, T(b + "indexer.k_norm.weight").offset),
@@ -1841,7 +1961,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                   mtl::Arg::B(TL), mtl::Arg::B(DD), mtl::Arg::B(PL),
                   mtl::Arg::V(a), mtl::Arg::B(rw && mrope_on() ? mropeBig_ : mrope_)};
         if (rw) d.args.push_back(mtl::Arg::B(rinfo_));
-        else if (paged) {
+        else if (prep_paged) {
             d.args.push_back(mtl::Arg::B(rinfo_));
             d.args.push_back(mtl::Arg::B(kv_wmap_, (size_t) qi * MAXT * 4));
         }
@@ -1850,40 +1970,43 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.tg[0] = 256;
         push(ds, d);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
-        mtl::Dispatch s;
-        s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
-        s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(PL), mtl::Arg::B(DD), mtl::Arg::B(scores_),
-                  mtl::Arg::V(a)};
-        if (rw) s.args.push_back(mtl::Arg::B(rinfo_));
-        s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
-        s.grid[1] = ntok;
-        s.tg[0] = 256;
+        const mtl::Arg qids_arg = (cq >= 0) ? mtl::Arg::B(qids_core_, (size_t) cq * MAXT * G_BUD * 4) : mtl::Arg::B(qids_);
         const bool sel = !(fuse_ && pos0 + ntok <= G_BUD);
-        if (sel) {
-            push(ds, s);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, 2});
-        }
-        mtl::Dispatch k;
-        k.p = rw ? P(lqsa_, "qsa_topk2", rc, "qsa_topk#rows") : P(lqsa_, "qsa_topk2", {}, "qsa_topk");
-        k.args = {mtl::Arg::B(scores_), mtl::Arg::B(qids_), mtl::Arg::V(a)};
-        if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
-        k.grid[0] = ntok;
-        k.tg[0] = 1024;
-        if (sel) {
-            push(ds, k);
-            if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
-        }
-        if (paged && cuts_ && cut_role_ && cut_l_) {
-            const int cpos = (int) ds.size();
-            cuts_->push_back(cpos);
-            if (cut_wait_) cut_wait_->push_back(cpos);
-            cut_role_->push_back(3);
-            cut_l_->push_back(qi);
+        if (!reuse_qids) {
+            mtl::Dispatch s;
+            s.p = rw ? P(lqsa_, "qsa_score", rc, "qsa_score#rows") : P(lqsa_, "qsa_score", {}, "qsa_score");
+            s.args = {mtl::Arg::B(qidx_), mtl::Arg::B(PL), mtl::Arg::B(DD), mtl::Arg::B(scores_),
+                      mtl::Arg::V(a)};
+            if (rw) s.args.push_back(mtl::Arg::B(rinfo_));
+            s.grid[0] = (uint32_t) (((pos0 + ntok) / 4 + 1 + 7) / 8);
+            s.grid[1] = ntok;
+            s.tg[0] = 256;
+            if (sel) {
+                push(ds, s);
+                if (rec_) rec_->push_back({(int) ds.size() - 1, 2});
+            }
+            mtl::Dispatch k;
+            k.p = rw ? P(lqsa_, "qsa_topk2", rc, "qsa_topk#rows") : P(lqsa_, "qsa_topk2", {}, "qsa_topk");
+            k.args = {mtl::Arg::B(scores_), qids_arg, mtl::Arg::V(a)};
+            if (rw) k.args.push_back(mtl::Arg::B(rinfo_));
+            k.grid[0] = ntok;
+            k.tg[0] = 1024;
+            if (sel) {
+                push(ds, k);
+                if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+            }
+            if (paged && cuts_ && cut_role_ && cut_l_) {
+                const int cpos = (int) ds.size();
+                cuts_->push_back(cpos);
+                if (cut_wait_) cut_wait_->push_back(cpos);
+                cut_role_->push_back(3);
+                cut_l_->push_back(qi);
+            }
         }
         mtl::Dispatch at;
         at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(KQ), mtl::Arg::B(VQ), mtl::Arg::B(KS),
-                   mtl::Arg::B(VS), mtl::Arg::B(qids_), mtl::Arg::B(part_), mtl::Arg::V(a)};
+                   mtl::Arg::B(VS), qids_arg, mtl::Arg::B(part_), mtl::Arg::V(a)};
         if (rw) at.args.push_back(mtl::Arg::B(rinfo_));
         at.grid[0] = G_QCHUNKS;
         at.grid[1] = G_QKV;
@@ -2301,7 +2424,7 @@ void Window::ple_cpu(int Tn) {
     }
 }
 
-bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
+bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err, bool is_decode) {
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
@@ -2311,11 +2434,13 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const int req_passes = active_loop_passes();
     if (loop_adaptive_ && lp_ && req_passes >= 2 && !rows_) {
         if (pos0 <= adaptive_skip_pos_) adaptive_skip_pos_ = INT64_MAX;
-        bool all_outside = true;
-        const float* tf = think_flag_.as<float>();
-        for (int t = 0; t < Tn; ++t) if (tf[t] > 0.0f) { all_outside = false; break; }
-        adaptive_t1_ = all_outside || (pos0 > adaptive_skip_pos_);
-        if (adaptive_t1_) adaptive_skip_pos_ = std::min(adaptive_skip_pos_, pos0);
+        if (is_decode) {
+            bool all_outside = true;
+            const float* tf = think_flag_.as<float>();
+            for (int t = 0; t < Tn; ++t) if (tf[t] > 0.0f) { all_outside = false; break; }
+            adaptive_t1_ = all_outside || (pos0 > adaptive_skip_pos_);
+            if (adaptive_t1_) adaptive_skip_pos_ = std::min(adaptive_skip_pos_, pos0);
+        }
     }
     const int eff_passes = (lp_ && !adaptive_t1_) ? req_passes : 1;
     const bool cd_active = !rows_ && loop_cd_active(eff_passes);
@@ -2348,6 +2473,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     else if (qdirty_) {
         for (int t = 0; t < MAXT; ++t)
             for (int c = 0; c < G_BUD; ++c) qids_.as<int>()[t * G_BUD + c] = c;
+        if (qids_core_.ptr)
+            for (int q = 0; q < 4; ++q)
+                for (int t = 0; t < MAXT; ++t)
+                    for (int c = 0; c < G_BUD; ++c)
+                        qids_core_.as<int>()[(q * MAXT + t) * G_BUD + c] = c;
         qdirty_ = false;
     }
     kv_pos0_ = pos0;
@@ -4527,22 +4657,27 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
         } else {
             const int qi = loop_qi(l);
+            const bool qonly = loop_qsa_qonly();
             dq(TN(b + "attn_q.weight"), p.Wq);
-            dq(TN(b + "attn_k.weight"), p.Wk);
-            dq(TN(b + "attn_v.weight"), p.Wv);
+            if (!qonly) {
+                dq(TN(b + "attn_k.weight"), p.Wk);
+                dq(TN(b + "attn_v.weight"), p.Wv);
+                dq(TN(b + "indexer.k_proj.weight"), p.Wik);
+            }
             dq(TN(b + "indexer.q_proj.weight"), p.Wiq);
-            dq(TN(b + "indexer.k_proj.weight"), p.Wik);
             dq(TN(b + "attn_output.weight"), p.Wout);
             gemm(p.mixh, p.Wq, p.qfull, T, G_QFULL, N);
-            gemm(p.mixh, p.Wk, p.kcur, T, 512, N);
-            gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
+            if (!qonly) {
+                gemm(p.mixh, p.Wk, p.kcur, T, 512, N);
+                gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
+                gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
+            }
             gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
-            gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
-            if (kv_ssd_) {
+            if (kv_ssd_ && !qonly) {
                 flush_pg_ds();
                 kv_ssd_->prepare_write(qi, pos0, T, kv_wmap_pg_.as<int32_t>());
-                D(PP(p.lqsa, "qsa_prep", qsa_c(true), qsa_k(true)),
+                D(PP(p.lqsa, "qsa_prep", qsa_c(true, false), qsa_k(true, false)),
                   {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
                    mtl::Arg::B(W_, TN(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "attn_k_norm.weight").offset),
                    mtl::Arg::B(W_, TN(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "indexer.k_norm.weight").offset),
@@ -4551,7 +4686,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                    mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_),
                    mtl::Arg::B(rinfo_), mtl::Arg::B(kv_wmap_pg_)}, G_QPREP, T, 256);
             } else {
-                D(PP(p.lqsa, "qsa_prep", qsa_c(), qsa_k()),
+                D(PP(p.lqsa, "qsa_prep", qsa_c(false, qonly), qsa_k(false, qonly)),
                   {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
                    mtl::Arg::B(W_, TN(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "attn_k_norm.weight").offset),
                    mtl::Arg::B(W_, TN(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "indexer.k_norm.weight").offset),
@@ -5097,7 +5232,7 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
     // windows that sample nothing (head_sampling off)
     static const bool logpos = std::getenv("STRATA_LOGPOS") != nullptr;
     Window* win = (Window*) w;
-    if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
+    if (!win->run(T, tokens, pos0, head || logpos, out, err, head)) return false;
     return !head || win->sample_rows(T, out, err);   // a sampled / penalised / biased request: the head rows' tokens by the sampler chain (nothing to do for greedy)
 }
 void window_reset(const strata::core::SessionState* ss) {
@@ -5220,7 +5355,7 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         for (int i = 0; i < k; ++i) tk[i] = (int32_t) tokens[c + i];
-        if (!g_window->run(k, tk, pos0 + c, false, out, err) || !g_window->commit(k, err)) return false;
+        if (!g_window->run(k, tk, pos0 + c, false, out, err, false) || !g_window->commit(k, err)) return false;
         if (!g_window->tap_deliver_dec(k, pos0 + c, err)) return false;   // DFlash2
         if (on_chunk && !on_chunk(nullptr, k, pos0 + c, err)) return false;
     }

@@ -47,24 +47,52 @@ def host_info() -> dict[str, Any]:
     }
 
 
+def _parse_top_mem_gb(token: str) -> float:
+    m = re.match(r"^([0-9.]+)([KMGTP]?)[+-]?$", token.strip(), re.I)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    scale = {"B": 1 / (1024 ** 3), "": 1 / (1024 ** 3), "K": 1 / (1024 ** 2), "M": 1 / 1024, "G": 1.0, "T": 1024.0}
+    return val * scale.get(unit, 0.0)
+
+
 def memory_snapshot() -> dict[str, Any]:
     swap_raw = sysctl("vm.swapusage", "")
     swap_used_mb = 0.0
     m = re.search(r"used\s*=\s*([0-9.]+)M", swap_raw)
     if m:
         swap_used_mb = float(m.group(1))
-    # Find largest resident strata / llama process RSS
+    # Find largest resident strata / llama process RSS and its macOS phys_footprint (Activity Monitor MEM)
     proc_rss_gb = 0.0
+    top_pid = 0
     try:
-        out = subprocess.check_output(["ps", "-axo", "rss=,comm="], text=True)
+        out = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="], text=True)
         for line in out.splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2 and any(k in parts[1].lower() for k in ("strata", "llama", "splash")):
-                kb = int(parts[0])
-                proc_rss_gb = max(proc_rss_gb, kb / (1024 ** 2))
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3 and any(k in parts[2].lower() for k in ("strata", "llama", "splash")):
+                rss_gb = int(parts[1]) / (1024 ** 2)
+                if rss_gb > proc_rss_gb:
+                    proc_rss_gb = rss_gb
+                    top_pid = int(parts[0])
     except Exception:
         pass
-    return {"proc_rss_gb": round(proc_rss_gb, 2), "swap_used_mb": round(swap_used_mb, 1)}
+    proc_footprint_gb = 0.0
+    if top_pid > 0 and sys.platform == "darwin":
+        try:
+            tout = subprocess.check_output(["top", "-l", "1", "-pid", str(top_pid), "-stats", "pid,mem"], text=True, stderr=subprocess.DEVNULL)
+            for line in tout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == str(top_pid):
+                    proc_footprint_gb = _parse_top_mem_gb(parts[1])
+                    break
+        except Exception:
+            pass
+    return {
+        "proc_footprint_gb": round(proc_footprint_gb, 2),
+        "proc_rss_gb": round(proc_rss_gb, 2),
+        "swap_used_mb": round(swap_used_mb, 1),
+    }
 
 
 def http_json(url: str, timeout: float = 10.0) -> dict[str, Any]:
@@ -287,7 +315,8 @@ def run_short_suite(base_url: str, model: str, label: str, extra: dict[str, Any]
     mem = memory_snapshot()
     print(
         f"  SUMMARY {label}: {passed}/{len(rows)} pass | think={think_dec} tok/s | "
-        f"direct={direct_dec} tok/s | mean={mean_dec} tok/s | RSS={mem['proc_rss_gb']} GB | swap={mem['swap_used_mb']} MB",
+        f"direct={direct_dec} tok/s | mean={mean_dec} tok/s | "
+        f"Footprint={mem['proc_footprint_gb']} GB (RSS={mem['proc_rss_gb']} GB) | swap={mem['swap_used_mb']} MB",
         flush=True,
     )
     return {
@@ -333,7 +362,7 @@ def run_long_context_niah(
         f"  [Turn 1 Cold] prompt={r1['prompt_tokens']:,} (cached={r1['cached_tokens']:,}) | "
         f"prefill={r1['prefill_tok_s']:5.1f} tok/s (ttft={r1['ttft_s']:5.1f}s) | "
         f"decode={r1['decode_tok_s']:5.1f} tok/s ({r1['completion_tokens']} tok) | "
-        f"NIAH={niah_score}/3 {found} | RSS={mem1['proc_rss_gb']} GB swap={mem1['swap_used_mb']} MB",
+        f"NIAH={niah_score}/3 {found} | Footprint={mem1['proc_footprint_gb']} GB (RSS={mem1['proc_rss_gb']} GB) swap={mem1['swap_used_mb']} MB",
         flush=True,
     )
 
@@ -354,7 +383,7 @@ def run_long_context_niah(
     print(
         f"  [Turn 2 Warm] prompt={r2['prompt_tokens']:,} (cached={r2['cached_tokens']:,}) | "
         f"warm_ttft={r2['ttft_s']:5.2f}s | decode={r2['decode_tok_s']:5.1f} tok/s ({r2['completion_tokens']} tok) | "
-        f"recall={'PASS' if warm_ok else 'FAIL'} | RSS={mem2['proc_rss_gb']} GB swap={mem2['swap_used_mb']} MB",
+        f"recall={'PASS' if warm_ok else 'FAIL'} | Footprint={mem2['proc_footprint_gb']} GB (RSS={mem2['proc_rss_gb']} GB) swap={mem2['swap_used_mb']} MB",
         flush=True,
     )
 
@@ -419,15 +448,16 @@ def main() -> int:
 
     print("\n=== MARKDOWN SUMMARY TABLE ===", flush=True)
     if out["short"]:
-        print("| 0K Mode | Pass | Think Decode (`tok/s`) | Direct Decode (`tok/s`) | Mean (`tok/s`) | RSS (`GB`) |")
+        print("| 0K Mode | Pass | Think Decode (`tok/s`) | Direct Decode (`tok/s`) | Mean (`tok/s`) | Footprint / RSS (`GB`) |")
         print("|:---|:---:|---:|---:|---:|---:|")
         for s in out["short"]:
             print(
                 f"| {s['label']} | {s['pass']}/{s['total']} | {s['think_tok_s']:.1f} | "
-                f"{s['direct_tok_s']:.1f} | {s['mean_tok_s']:.1f} | {s['mem']['proc_rss_gb']:.2f} |"
+                f"{s['direct_tok_s']:.1f} | {s['mean_tok_s']:.1f} | "
+                f"{s['mem']['proc_footprint_gb']:.1f} / {s['mem']['proc_rss_gb']:.2f} |"
             )
     if out["long"]:
-        print("\n| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`tok/s`) | Warm Reuse (`cached` / `TTFT`) | 3-Needle NIAH | RSS (`GB`) |")
+        print("\n| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`tok/s`) | Warm Reuse (`cached` / `TTFT`) | 3-Needle NIAH | Footprint / RSS (`GB`) |")
         print("|:---|---:|---:|---:|:---|:---:|---:|")
         for r in out["long"]:
             print(
@@ -435,7 +465,7 @@ def main() -> int:
                 f"{r['cold_decode_tok_s']:.1f} / {r['warm_decode_tok_s']:.1f} | "
                 f"{r['warm_cached_tokens']:,} tok in {r['warm_ttft_s']:.2f}s | "
                 f"{r['niah_passed']}/{r['niah_total']} ({'OK' if r['warm_recall_ok'] else 'WARN'}) | "
-                f"{r['mem']['proc_rss_gb']:.2f} |"
+                f"{r['mem']['proc_footprint_gb']:.1f} / {r['mem']['proc_rss_gb']:.2f} |"
             )
 
     if args.json_out:

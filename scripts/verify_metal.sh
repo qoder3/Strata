@@ -31,7 +31,7 @@ bash -n "$REPO_ROOT/presets/qwen4-looped-metal/run.sh"
 "$REPO_ROOT/presets/qwen4-looped-metal/setup.sh" --dry-run --skip-build >/dev/null
 
 log "5/5 Checking Metal/preset hygiene (no hardcoded local home paths)"
-if git -C "$REPO_ROOT" grep -n "/Users/" -- engine/metal/ presets/ scripts/ README.md THIRD_PARTY_NOTICES.md 2>/dev/null; then
+if git -C "$REPO_ROOT" grep -n "/Users/" -- engine/metal/ presets/ scripts/ README.md THIRD_PARTY_NOTICES.md ':!scripts/verify_metal.sh' 2>/dev/null; then
   echo "ERROR: found hardcoded /Users/ path in Metal/preset files!" >&2
   exit 1
 fi

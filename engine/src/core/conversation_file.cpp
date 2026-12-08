@@ -884,8 +884,12 @@ bool get_payload_streamed(In& in, SavedConversation& s, const SessionKvSink& sin
     uint64_t n = 0;
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
     if (n > 0 && in.limits.admit) {
+        const uint64_t live_bytes = s.live.bytes();
+        const uint64_t per_ckpt = live_bytes > 0
+            ? std::min(state_one, sat_add_local(live_bytes, uint64_t(1) << 20))
+            : state_one;
         const uint64_t need = std::min(session_read_peak_bytes(file_size),
-                                       sat_add_local(sat_mul_local(n, state_one), uint64_t(4) << 20));
+                                       sat_add_local(sat_mul_local(n, per_ckpt), uint64_t(4) << 20));
         std::string why;
         if (!in.limits.admit(need, why)) {
             in.kind = SessionError::memory;

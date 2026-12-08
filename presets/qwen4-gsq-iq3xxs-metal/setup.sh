@@ -32,10 +32,11 @@ PROMPT_CHUNK=""
 MAX_CONTEXT="524288"
 KV_SSD=0
 NO_KV_SSD=0
-KV_HOT_K="64"
+KV_HOT_K="0"
 PREFILL_TAIL="2048"
 NO_IDX_FP16=0
 NO_ADAPTIVE=0
+NO_SHARE_QSA=0
 UNCENSORED=0
 NO_DFLASH2=0
 NO_VISION=0
@@ -74,12 +75,13 @@ Options:
   --max-context <N>        Native context length up to 1048576 / 1M (default: 524288)
   --kv-ssd                 Force-enable MFlashKV tiered NVMe SSD KV cache (auto-on >262144)
   --no-kv-ssd              Force full-RAM KV cache even above 262144
-  --kv-hot-k <K>           MFlashKV hot RAM pool in thousands of cells (default: 64 = 360/648 MiB)
+  --kv-hot-k <K>           MFlashKV hot RAM pool in thousands of cells (default: auto 112K on 512K shared-QSA t2/t3, 64K otherwise)
   --prefill-tail <N>       Tail-Looped T=1 background prefill + full T on last N tokens (default: 2048; 0=off)
   --loop-cd-omega <W>      Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15; default: 0.0)
   --gdn-ckpt-f16           Opt-in FP16 GDN checkpoint compression (-47.8% checkpoint RAM/SSD, 2x faster spill)
   --no-idx-fp16            Keep QSA pooled indexer keys in FP32 instead of FP16
   --no-adaptive            Disable Phase-Adaptive Depth (T=3/T=2 inside <think> -> T=1 after </think>)
+  --no-share-qsa           Disable Cross-Loop QSA Sharing (18 -> 10 QSA layers on t2/t3)
   --uncensored             Enable optional runtime control vector (cvec-nht.gguf, 316 KB, weights untouched)
   --no-cvec                Disable control vector (default; kept as explicit alias)
   --no-dflash2             Disable DFlash 2 speculative decoding (skips downloading dflash2 pack)
@@ -117,6 +119,7 @@ while [[ $# -gt 0 ]]; do
     --gdn-ckpt-f16)     GDN_CKPT_F16=1; shift ;;
     --no-idx-fp16)      NO_IDX_FP16=1; shift ;;
     --no-adaptive)      NO_ADAPTIVE=1; shift ;;
+    --no-share-qsa)     NO_SHARE_QSA=1; shift ;;
     --uncensored)       UNCENSORED=1; shift ;;
     --no-cvec)          UNCENSORED=0; shift ;;
     --no-dflash2)       NO_DFLASH2=1; shift ;;
@@ -376,6 +379,7 @@ for mode in t1 t2 t3; do
   [[ "$NO_KV_SSD" -eq 1 ]]    && R_ARGS+=(--no-kv-ssd)
   [[ "$NO_IDX_FP16" -eq 1 ]]  && R_ARGS+=(--no-idx-fp16)
   [[ "$NO_ADAPTIVE" -eq 1 ]]  && R_ARGS+=(--no-adaptive)
+  [[ "$NO_SHARE_QSA" -eq 1 ]] && R_ARGS+=(--no-share-qsa)
   [[ "$UNCENSORED" -eq 1 ]]   && R_ARGS+=(--uncensored)
   [[ "$GDN_CKPT_F16" -eq 1 ]] && R_ARGS+=(--gdn-ckpt-f16)
   [[ "$LOOP_CD_OMEGA" != "0.0" && "$LOOP_CD_OMEGA" != "0" ]] && R_ARGS+=(--loop-cd-omega "$LOOP_CD_OMEGA")

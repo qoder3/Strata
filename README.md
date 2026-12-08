@@ -1,6 +1,6 @@
 # Strata-Metal
 
-**High-throughput Apple Silicon Metal 4 inference engine for Qwen4 Hybrid MoE models — up to `93–104 tok/s` (`T=1`), `80–88 tok/s` (`Looped v4 T=3`), and native `512K–1M` context with constant ~7.5 GB RSS on a 24 GB Mac.**
+**High-throughput Apple Silicon Metal 4 inference engine for Qwen4 Hybrid MoE models — up to `93–104 tok/s` (`T=1`), `80–88 tok/s` (`Looped v4 T=3`), and native `512K–1M` context in ~12–13.5 GB total macOS memory footprint (~7.1–7.8 GB `ps` RSS) on a 24 GB Mac.**
 
 Built as a heavily specialized Apple Silicon (Metal 4) fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT License; upstream README preserved in [README.upstream.md](README.upstream.md), full credits in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -30,14 +30,15 @@ python3 bench/repro_metal.py --url http://127.0.0.1:10101 --contexts 0,32768,131
 
 ### Long Context Scaling, 3-Needle NIAH & Prefix Cache Reuse (`512K MFlashKV`, `72L Looped T=3`)
 
-| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`Turn 1 / Turn 2`) | Warm Prefix Reuse (`cached` / `TTFT`) | 3-Needle NIAH | RSS (`GB`) |
+| Context | Actual Tokens | Cold Prefill (`tok/s`) | Decode (`Turn 1 / Turn 2`) | Warm Prefix Reuse (`cached` / `TTFT`) | 3-Needle NIAH | Footprint / RSS (`GB`) |
 |:---|---:|---:|---:|:---|:---:|---:|
-| **`~48K`** | `48,417` | **`387.4`** (`125.0 s`) | **`43.9 / 44.4 tok/s`** | `48,412` tok in **`2.54 s`** | **3/3 + Turn 2 PASS** | `7.44` |
-| **`~194K`** | `193,620` | **`314.6`** (`615.5 s`) | **`29.0 / 36.0 tok/s`** | `193,615` tok in **`4.35 s`** | **3/3 + Turn 2 PASS** | `7.59` |
-| **`~330K`** *(live agentic IDE)* | `332,466` | `169` *(delta)* | **`36.0–37.8 tok/s`** | `330,884` tok in **`15.6 s`** | real coding session | `~7.8` |
+| **`~48K`** | `48,417` | **`387.4`** (`125.0 s`) | **`43.9 / 44.4 tok/s`** | `48,412` tok in **`2.54 s`** | **3/3 + Turn 2 PASS** | `~13.3` / `7.44` |
+| **`~131K`** *(Cross-Loop QSA `10L`, `HOT_K=112`)* | `131,148` | **`442.5`** (`296.1 s`, `+10.2%`) | **`61.7 / 43.9 tok/s`** | `131,144` tok in **`2.35 s`** (`spill 4.79 s`) | **3/3 + Turn 2 PASS** | `~12.8` / `7.6` |
+| **`~194K`** *(baseline `18L`, `HOT_K=64`)* | `193,620` | **`314.6`** (`615.5 s`) | **`29.0 / 36.0 tok/s`** | `193,615` tok in **`4.35 s`** | **3/3 + Turn 2 PASS** | `~13.5` / `7.59` |
+| **`~349K`** *(live agentic IDE, Cross-Loop QSA `10L`)* | `349,046` | **`163–191`** *(delta)* | **`35.0–38.1 tok/s`** *(peaks `42–52`)* | `347,300` tok in **`10.7 s`** | real coding session | `~13.1` / `8.1` |
 | **`1M` (`1,048,576`)** *(`t1` MFlashKV)* | `40K` test in `1M` window | **`455.8`** | **`44.6 tok/s`** | `99.88%` hot KV hit | **3/3 PASS** | `9.5 GB` arena |
 
-> **Constant RAM at long context:** with `MFlashKV`, server RSS grows by only **`+470 MB`** from `0K` (`7.12 GB`) to **`194K` (`7.59 GB`)**, while keeping `3/3` NIAH accuracy and **`4.35 s`** warm reuse.
+> **Transparent macOS memory accounting:** macOS Activity Monitor / `task_vm_info.phys_footprint` (`top -stats mem`) reports **`~12.0–13.5 GB`** total physical footprint for the `512K` `T=3` configuration (`7.5 GB` `mlock` expert arena + `~4.0–4.3 GiB` Metal/KV buffers + `DFlash 2` + `~0.63 GiB` hot `MFlashKV`), while `ps -o rss` reports **`~7.1–8.1 GB`** (uncompressed resident pages only). Both remain virtually flat from `0K` to `349K+` (`bench/repro_metal.py` now reports both `Footprint` and `RSS`).
 
 ---
 
@@ -107,7 +108,8 @@ Users unpacking a prebuilt tarball can skip compilation by passing `--skip-build
 
 1. **Native `512K–1M` Context on 24 GB Mac (`FWHT K4V4` + `FP16 Indexer` + `MFlashKV`)**
    - `FWHT-256 + per-32 K4V4` KV cache (`STRATA_METAL_KV_K4=1`) + `FP16` QSA pooled indexer (`STRATA_METAL_IDX_FP16=1`, `-50%` indexer RAM, `mean_KL = 0.000006`).
-   - **MFlashKV (`STRATA_METAL_KV_SSD=1`):** 100%-lossless 4-cell QSA-aligned NVMe SSD KV cache with fixed hot RAM pool (`648 MiB` on `T=3` / `360 MiB` on `T=1`), 6 parallel I/O threads, gap-coalesced reads, `MTLSharedEvent` sync, and full conversation park/restore streaming (`mean_KL = 0.000000`, `46/46` bit-exact under 372K forced evictions).
+   - **Cross-Loop QSA Sharing (`STRATA_METAL_LOOP_SHARE_QSA=1`, `STRATA_METAL_LOOP_SHARE_QIDS=1`):** loop passes `1..2` share pass-0's QSA K/V and resolved indexer block IDs (`18 → 10` QSA layers; `119/119` exact token match, `prefix_mean_KL = 0.000303 < 0.0005` on strict `draft=none`, full-`T=3` gate), cutting `131K` MFlashKV SSD reads by **`-96.8%` (`31.3×`)**, speeding up resolve **`6.88×`**, shrinking SSD `spill/` **`-39.6%` (`2.5×` faster)**, and expanding the hot RAM pool from `64K → 112K` in the same `630 MiB` budget.
+   - **MFlashKV (`STRATA_METAL_KV_SSD=1`):** 100%-lossless 4-cell QSA-aligned NVMe SSD KV cache with fixed hot RAM pool (`630 MiB` = `112K` cells on shared-QSA `T=3`, `360 MiB` = `64K` on `T=1`), 6 parallel I/O threads, gap-coalesced reads, `MTLSharedEvent` sync, and full multi-checkpoint SSD spill + cancelled-prefill preservation (`mean_KL = 0.000000`, `46/46` bit-exact under 372K forced evictions).
 2. **Full Looped v4 (`v2.2`) Stack + Dynamic Runtime Controls on Metal**
    - Open-Channel Pure-Recurrence v4 (`core=[12,28)`, 72 logical layers at `T=3`, `hooks=0`) with FP32 `matmul2d` mixers (`34×` faster).
    - **Per-request `loop_passes=1|2|3`** (bit-exact `T=1` stock bypass without restarting) + **`LoopCD-Hidden`** (`--loop-cd-omega`, `--loop-cd-thinking`, per-request overrides, `-13.5%` to `-33.5%` `<think>` tokens) + **`loop_key` KV/checkpoint cache isolation**.

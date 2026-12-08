@@ -14559,6 +14559,9 @@ int main(int argc, char** argv) {
                     if (!o.loop_adapter.empty() && o.loop_passes > 1) {
                         c.switches.push_back({"metal_loop_passes", o.loop_passes});
                         c.switches.push_back({"metal_loop_coda_compact", o.loop_coda == "compact" ? 1 : 0});
+                        const char* esq = std::getenv("STRATA_METAL_LOOP_SHARE_QSA");
+                        const int share_qsa = esq ? std::atoi(esq) : 0;
+                        if (share_qsa > 0) c.switches.push_back({"metal_loop_share_qsa", share_qsa});
                     }
                 }
 #endif
@@ -14944,34 +14947,18 @@ int main(int argc, char** argv) {
             }
             estimate += stage_estimate;
             // Direct-to-SSD spill when RAM budget or physical RAM admission refuses parking: streams K/V straight from
-            // the live session buffers to disk (only the deepest checkpoint + live running state in RAM briefly).
+            // the live session buffers to disk while keeping the full checkpoint chain (bounded by --prompt-cache and
+            // spread by --prompt-cache-spread) so a late edit/annotation rewinds to the nearest intermediate checkpoint
+            // instead of falling all the way back to the root system prompt.
             auto spill_direct = [&](const char* why) -> bool {
                 if (n_st != 0 || !spill_ready_meta((int64_t) src.ids.size(), (uint64_t) estimate, why)) return false;
                 try {
-                    std::vector<ConvCheckpoint> slim_ck = strata::core::session_checkpoints_to_save(view.checkpoints);
-                    // Also retain the root/system-prompt checkpoint alongside the deepest one (~18 MB metadata, no extra K/V)
-                    // so subagents sharing the same system prompt can reuse it even after the main session spills to SSD.
-                    if (o.prompt_cache_root > 0 && view.checkpoints.size() > 1) {
-                        const ConvCheckpoint* root_ck = nullptr;
-                        for (const ConvCheckpoint& c : view.checkpoints)
-                            if ((int64_t) c.ids.size() >= o.prompt_cache_root &&
-                                (!root_ck || c.ids.size() < root_ck->ids.size()))
-                                root_ck = &c;
-                        if (root_ck != nullptr &&
-                            (slim_ck.empty() || root_ck->ids.size() != slim_ck[0].ids.size()))
-                            slim_ck.insert(slim_ck.begin(), *root_ck);
-                    }
-#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
-                    const strata::core::ConversationView sview{src.ids, src.imgs, slim_ck, src.cvec, src.loop_key};
-#else
-                    const strata::core::ConversationView sview{src.ids, src.imgs, slim_ck, src.cvec};
-#endif
                     strata::core::SavedConversation meta;
                     std::vector<strata::core::SessionKvSource> sources;
                     std::string se;
                     const auto st0 = Clock::now();
                     uint64_t serial = 0;
-                    if (!strata::core::conversation_snapshot_sources(meta, sources, sview, src.session, g, draft0, se) ||
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, view, src.session, g, draft0, se) ||
                         !spill.put_streamed(meta, sources, (uint64_t) estimate, *spill_id, se, &serial)) {
                         std::fprintf(stderr, "strata serve: conversation cache: direct SSD spill (%s) failed: %s\n",
                                      why, se.c_str());
@@ -24415,6 +24402,39 @@ int main(int argc, char** argv) {
                 live_ok = true;
                 std::fprintf(stderr, "strata serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
+            } else if (!nf_hit && o.prompt_cache > 0 && req_ckpt && !checks.empty()) {
+                // Cancelled mid-chunk (pp_exact == false): the live running state may be past pp_reached, but
+                // checkpoints saved before cancellation are exact and all K/V cells below the deepest one are intact.
+                // Rewind live state to that checkpoint so switching to another chat/subagent parks our read progress
+                // to RAM/SSD instead of discarding minutes of prefill work.
+                const ConvCheckpoint* clean = nullptr;
+                for (const ConvCheckpoint& c : checks)
+                    if (!c.ids.empty() && c.ids.size() <= cur.size() && starts_with(c.ids, c.imgs) &&
+                        (clean == nullptr || c.ids.size() > clean->ids.size()))
+                        clean = &c;
+                bool restored = clean != nullptr && clean->stage_parts.size() == stages.size() &&
+                                cudaDeviceSynchronize() == cudaSuccess && checkpoint_restore(*clean, ss, g);
+                for (size_t i = 0; restored && i < stages.size(); ++i) {
+                    const strata::core::OnDevice on(stages[i]->dev);
+                    restored = cudaDeviceSynchronize() == cudaSuccess &&
+                               checkpoint_restore(clean->stage_parts[i], stages[i]->ss, g);
+                }
+                if (restored) {
+                    const int64_t kept = (int64_t) clean->ids.size();
+                    if (use_mtp && kept > 0) mtp.kv_restore(kept);
+                    live = clean->ids;
+                    live_imgs = clean->imgs;
+                    auto stale_ckpt = [&](const ConvCheckpoint& c) {
+                        return c.ids.empty() || c.ids.size() > live.size() ||
+                               !std::equal(c.ids.begin(), c.ids.end(), live.begin());
+                    };
+                    if (ckpt_pool.on()) ckpt_pool.erase_if(checks, stale_ckpt);
+                    else checks.erase(std::remove_if(checks.begin(), checks.end(), stale_ckpt), checks.end());
+                    if (tail_ckpt_len > kept) tail_ckpt_len = -1;
+                    live_ok = true;
+                    std::fprintf(stderr, "strata serve: cancelled request keeps its deepest checkpoint: %lld tokens live\n",
+                                 (long long) kept);
+                }
             }
 #if defined(STRATA_GPU_METAL)
             if (live_ok) {
