@@ -171,3 +171,49 @@ native ping events and Responses already sends response.in_progress.
 A fixed total deadline still needs enough time on the client or proxy.
 For a 524,288-token window, allow room for the response and compact history
 before sending the request. The server never silently discards user messages.
+
+### Experimental MFlashKV and QSA prefill
+
+Two independent settings in the server config's `env` section are available
+with a rebuilt Metal engine. Both default to the existing paths.
+
+* `STRATA_METAL_KV_POLICY=clock` (default) or `reuse` with `STRATA_METAL_KV_SSD=1`.
+  Reuse gives blocks referenced in separate slices up to three CLOCK chances
+  in the existing reference byte. It keeps the same hot pool, sink protection,
+  backing format and logical history. The backing file is temporary. Session
+  persistence still requires the normal conversation spill settings.
+* `STRATA_METAL_QSA_PREFILL_TOPK2=1` uses the parallel decode selector during
+  prompt processing. It keeps all scores, the selection budget and tie order.
+  Set to `0` to use the original prompt selector.
+* `STRATA_METAL_KV_SSD_STATS=1` prints cumulative counters in the engine log.
+  Compare differences between requests. Misses count fetched blocks per batch.
+  Read bytes include coalescing gaps and may be served by the OS page cache.
+
+Use a separate profile, spill directory and engine log for experiments.
+The host regression and GPU parity test need no model weights. The optional
+long test runs FP16 QSA scoring on synthetic keys and queries, checks both
+selectors, then replays the same IDs through one K4/V4 cache layer at 128K,
+256K and 512K. It uses 112K hot cells, 1,024 prompt rows and 256 rows in
+eight-row windows. It checks all selected K, V and scale bytes. Times in
+the JSON lines are per 64-row GPU dispatch (median) or cumulative resolve
+time for the indicated phase. These are component measurements.
+
+```bash
+cmake --build "$BUILD_DIR" --target mflash_kv_test qsa_kv_bench
+"$BUILD_DIR/mflash_kv_test"
+"$BUILD_DIR/qsa_kv_bench" --long
+"$BUILD_DIR/qsa_kv_bench" --reverse
+```
+
+For end-to-end checks, start an isolated T3 server for each variant with
+DFlash2, cvec, SSD stats and a fresh engine log. With a reduced hot pool
+(`STRATA_METAL_KV_HOT_K=18`) the default 2,048 records exercise evictions.
+Keep the pool identical between runs. The working preset uses 112K. Use
+more rows for that pool, reserving space for the answer. Each JSONL output
+path must be new. This command sends four scored queries after warm-up
+and leaves the server configuration unchanged.
+
+```bash
+.venv/bin/python scripts/bench_loop_kv.py --port 10109 --label clock \
+  --rows 2048 --engine-log "$ENGINE_LOG" --out clock.jsonl
+```

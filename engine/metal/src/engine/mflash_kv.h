@@ -1,12 +1,12 @@
 // metal/src/engine/mflash_kv.h - MFlashKV-inspired tiered QSA KV cache for Apple Silicon Metal.
 //
-// Keeps a fixed-size Hot RAM Pool of `n_hot_blks * 16` cells per QSA layer inside the Metal shared buffers
+// Keeps a fixed-size Hot RAM Pool of `n_hot_blks * kBlk` cells per QSA layer inside the Metal shared buffers
 // (kq_, vq_, ksc_, vsc_), while offloading cold historical blocks (up to 1,048,576+ tokens) to a sparse,
 // unbuffered (F_NOCACHE), 4 KiB-aligned NVMe SSD backing file.
 //
 // Bit-exact lossless with full-RAM KV:
 //   * QSA attention kernels (`qsa_attn`, `qsa2.metal`, `qsa_flash`) are 100% unchanged: after `qsa_topk`
-//     writes logical cell IDs into `qids`, `resolve_qids` fetches any cold 16-cell blocks in parallel across
+//     writes logical cell IDs into `qids`, `resolve_qids` fetches any cold 4-cell blocks in parallel across
 //     NVMe I/O threads into CLOCK-LRU victim slots and rewrites `qids` in-place to physical hot-pool cells.
 //   * `qsa_prep` uses a tiny `wmap[t]` buffer (function constant 26) to write each incoming token's K/V into
 //     its pinned physical hot-pool cell, while `pooled_` / `tail_` / `dead_` / RoPE stay in logical coordinates.
@@ -43,6 +43,17 @@ public:
               size_t k_row_b, size_t v_row_b, size_t sc_row_b,
               const std::string& dir_hint, std::string& err) {
         close();
+        const char* policy = std::getenv("STRATA_METAL_KV_POLICY");
+        reuse_ = policy && std::strcmp(policy, "reuse") == 0;
+        if (policy && *policy && !reuse_ && std::strcmp(policy, "clock") != 0) {
+            err = "STRATA_METAL_KV_POLICY expects clock or reuse";
+            return false;
+        }
+        // Workers start at generation zero. No previous batch may be seen on re-init.
+        job_gen_ = 0;
+        hits_ = misses_ = evicts_ = 0;
+        flushes_ = read_bytes_ = write_bytes_ = 0;
+        resolve_ms_ = 0;
         n_qsa_ = n_qsa;
         max_cells_ = max_cells;
         n_logical_blks_ = (int) ((max_cells + kBlk - 1) / kBlk);
@@ -108,10 +119,10 @@ public:
 
         std::fprintf(stderr,
                      "strata metal: MFlashKV ON (hot=%d cells / %d blocks = %.1f MiB RAM across %d QSA layers; "
-                     "logical=%lld cells, disk block=%zu B %s, %d I/O threads)\n",
+                     "logical=%lld cells, disk block=%zu B %s, %d I/O threads, policy=%s)\n",
                      hot_cells(), n_hot_blks_,
                      (double) n_qsa_ * (double) hot_cells() * (double) (k_row_b_ + v_row_b_ + 2 * sc_row_b_) / (1024.0 * 1024.0),
-                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_);
+                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_, reuse_ ? "reuse" : "clock");
         return true;
     }
 
@@ -188,7 +199,8 @@ public:
             int s = L.blk_to_slot[(size_t) b];
             if (s >= 0) {
                 L.slot_epoch[(size_t) s] = L.epoch;
-                L.slot_ref[(size_t) s] = 1;
+                // Appending to a partial block is a write, not another independent query.
+                if (!reuse_ || !L.slot_ref[(size_t) s]) L.slot_ref[(size_t) s] = 1;
                 L.slot_dirty[(size_t) s] = 1;
                 continue;
             }
@@ -198,7 +210,7 @@ public:
             L.slot_ref[(size_t) s] = 1;
             L.slot_dirty[(size_t) s] = 1;
             // If writing starts mid-block (or ends before block end) and the block already exists on SSD,
-            // pre-load its existing cells so untouched cells in the same 16-cell block are preserved.
+            // pre-load its existing cells so untouched cells in the same 4-cell block are preserved.
             const int64_t blk_start = (int64_t) b << kBlkShift;
             const bool partial_lead = (pos0 > blk_start);
             if (partial_lead && L.blk_on_disk[(size_t) b]) {
@@ -256,8 +268,12 @@ public:
                 prev_b = b;
                 const int s = L.blk_to_slot[(size_t) b];
                 if (s >= 0) {
+                    // One promotion per independent slice. Repeated rows within a
+                    // single prefill batch must not saturate a one-off reference.
+                    auto& credit = L.slot_ref[(size_t) s];
+                    if (!reuse_) credit = 1;
+                    else if (L.slot_epoch[(size_t) s] != L.epoch && credit < kMaxCredit) ++credit;
                     L.slot_epoch[(size_t) s] = L.epoch;
-                    L.slot_ref[(size_t) s] = 1;
                     ++hits_;
                 } else if (s == -1) {
                     L.blk_to_slot[(size_t) b] = -2;   // mark queued
@@ -306,10 +322,10 @@ public:
     }
 
     // Greedily find the largest token count `ns >= 1` starting at `t0` (up to `max_ns`) whose union of unique
-    // 16-cell blocks in `qids` fits inside `max_batch_blocks()`. Guarantees zero hot-pool overflow on prefill!
+    // 4-cell blocks in `qids` fits inside `max_batch_blocks()`. Guarantees zero hot-pool overflow on prefill!
     int plan_prefill_slice(int64_t pos0, int t0, int T, const int32_t* qids, int budget) const {
         const int cap = max_batch_blocks();
-        // Fast bitset over n_logical_blks_ (at 1M cells: 65,536 bits = 8 KB on stack/vector!)
+        // Fast bitset over n_logical_blks_ (at 1M cells: 262,144 bits = 32 KB on stack/vector!)
         std::vector<uint64_t> seen((size_t) ((n_logical_blks_ + 63) / 64), 0ULL);
         int uniq = 0;
         int t = t0;
@@ -518,6 +534,16 @@ public:
         return true;
     }
 
+    struct Stats {
+        uint64_t hits, misses, evicts, flushes, read_bytes, write_bytes;
+        double resolve_ms;
+    };
+
+    // Snapshot from the caller thread between batches (after run_jobs has joined).
+    Stats stats() const {
+        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_};
+    }
+
     void report(FILE* f) const {
         const uint64_t tot = hits_ + misses_;
         const double hr = tot ? 100.0 * (double) hits_ / (double) tot : 100.0;
@@ -612,16 +638,19 @@ private:
         // Phase 2: CLOCK sweep avoiding current-epoch blocks and (when possible) pinned sink blocks [0..kSinkBlks)
         const int n = n_hot_blks_;
         int victim = -1;
-        for (int pass = 0; pass < 3 && victim < 0; ++pass) {
-            const bool allow_sinks = (pass >= 2);
+        // CLOCK keeps its original one-bit sweep. With reuse, age each
+        // non-pinned slot once per revolution, bounded even if all are hot.
+        const int sweeps = reuse_ ? kMaxCredit : 1;
+        for (int pass = 0; pass <= sweeps + 1 && victim < 0; ++pass) {
+            const bool allow_sinks = (pass > sweeps);
             for (int step = 0; step < n; ++step) {
                 const int s = L.clock_hand;
                 L.clock_hand = (s + 1) % n;
                 if (L.slot_epoch[(size_t) s] == L.epoch) continue;
                 const int old_b = L.slot_to_blk[(size_t) s];
                 if (!allow_sinks && old_b >= 0 && old_b < kSinkBlks) continue;
-                if (pass == 0 && L.slot_ref[(size_t) s]) {
-                    L.slot_ref[(size_t) s] = 0;
+                if (pass < sweeps && L.slot_ref[(size_t) s]) {
+                    --L.slot_ref[(size_t) s];
                     continue;
                 }
                 victim = s;
@@ -806,6 +835,8 @@ private:
         }
     }
 
+    static constexpr uint8_t kMaxCredit = 3;
+    bool reuse_ = false;
     int fd_ = -1;
     int n_qsa_ = 0;
     int64_t max_cells_ = 0;

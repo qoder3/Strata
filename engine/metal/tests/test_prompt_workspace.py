@@ -78,6 +78,7 @@ def main():
 #include <mach/mach.h>
 #include <array>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -90,6 +91,20 @@ namespace geo = strata_metal::geo;
 @BUFFERS@
 @PRELUDE@
 static bool gdn_fused_inputs(const std::string&) { return false; }   // the M5-only projections stay out of this fixture
+// An in-flight keep-alive command retains all tracked buffers until GPU
+// completion. Once untracked, no new command can acquire them. Inspect
+// weak references only, without wrapping setup/free in an allocation pool.
+size_t retained_after_gpu(id<MTLBuffer> __weak *refs, size_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        size_t retained = 0;
+        @autoreleasepool {
+            for (size_t i = 0; i < count; ++i) retained += refs[i] != nil;
+        }
+        if (!retained || std::chrono::steady_clock::now() >= deadline) return retained;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
 double now_ms() {
     return std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -181,10 +196,7 @@ bool scenario(mtl::Context& cx, bool had, bool k4, int type) {
 
         // No caller pool here in the default test: the runtime must own its cleanup.
         if (!setup(w, capacity)) return false;
-        size_t retained = 0;
-        @autoreleasepool {
-            for (size_t i = 0; i < buffers.size(); ++i) retained += previous[i] != nil;
-        }
+        const size_t retained = retained_after_gpu(previous, buffers.size());
         std::printf("capacity %d -> %d: old buffers retained = %zu of %zu; footprint %.1f MiB\n",
                     old_capacity, capacity, retained, buffers.size(), footprint_mib());
         if (!require(retained == 0, "growth deallocates every old Metal buffer")) return false;
@@ -202,10 +214,7 @@ bool scenario(mtl::Context& cx, bool had, bool k4, int type) {
         for (size_t i = 0; i < buffers.size(); ++i) last[i] = (__bridge id<MTLBuffer>)buffers[i]->handle;
     }
     for (auto* b : buffers) cx.free(*b);
-    bool freed = true;
-    @autoreleasepool {
-        for (size_t i = 0; i < buffers.size(); ++i) freed = freed && last[i] == nil;
-    }
+    const bool freed = retained_after_gpu(last, buffers.size()) == 0;
     std::printf("after final free: footprint %.1f MiB\n", footprint_mib());
     return require(freed, "final workspace deallocated without a caller pool");
 }

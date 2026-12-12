@@ -560,6 +560,7 @@ private:
     bool kv_k4_ = false; // FWHT K4V4 mode: 256-pt Walsh-Hadamard + 4-bit K & V (per-32 fp16 scales), STRATA_METAL_KV_K4=1
     bool idx_f16_ = false; // FP16 QSA indexer pooled keys (STRATA_METAL_IDX_FP16=1): 2x smaller & faster at 256K-1M
     int loop_share_qsa_ = 0; // STRATA_METAL_LOOP_SHARE_QSA=1 (p1/p2 share p0 KV, 10 QSA) | 2 (p2 shares p1 KV, 14 QSA)
+    bool prefill_topk2_ = false; // Reuse the exact decode selector for prompt batches.
     bool loop_share_qids_ = false; // STRATA_METAL_LOOP_SHARE_QIDS=1: reuse pass-0 resolved qids on pass 1..T-1
     mtl::Buffer qids_core_; // [4][MAXT][G_BUD] int32: pass-0 selected/resolved block IDs for core QSA layers
     std::unique_ptr<MFlashKv> kv_ssd_; // MFlashKV SSD-tiered QSA KV (STRATA_METAL_KV_SSD=1)
@@ -1325,6 +1326,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
     if (strata::kernels::cvec().loaded()) cvec_sync_buffers();
+    if (const char* mode = std::getenv("STRATA_METAL_QSA_PREFILL_TOPK2")) {
+        if (std::string(mode) != "0" && std::string(mode) != "1") { err = "STRATA_METAL_QSA_PREFILL_TOPK2 expects 0 or 1"; return false; }
+        prefill_topk2_ = std::atoi(mode) == 1;
+        if (prefill_topk2_) std::fprintf(stderr, "strata metal: QSA prefill selector=qsa_topk2\n");
+    }
     if (const char* mode = std::getenv("STRATA_METAL_MOLT_R")) {
         if (std::string(mode) != "0" && std::string(mode) != "1") { err = "STRATA_METAL_MOLT_R expects 0 or 1"; return false; }
         molt_r_ = std::atoi(mode) == 1;
@@ -4762,7 +4768,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                mtl::Arg::B(p.scores), mtl::Arg::V(a)},
                   (uint32_t) (((pos0 + T) / 4 + 1 + 63) / 64), (T + 15) / 16, 128);
             }
-            D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
+            D(prefill_topk2_ ? PP(lqsa_, "qsa_topk2") : PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
             if (kv_ssd_) {
                 if (use_flash) {
                     const uint32_t nq = (uint32_t) T * G_QOUT;
