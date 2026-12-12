@@ -141,10 +141,13 @@ void replay(const char* policy, int cells, const std::vector<int32_t>& logical) 
             ++slices;
         }
         if (!phase) kv.flush_all();
+        check(!kv.failed(), "KV I/O error");
         auto after = kv.stats();
+        const char* gap = std::getenv("STRATA_METAL_KV_READ_GAP");
         std::printf("{\"cells\":%d,\"hot\":%d,\"policy\":\"%s\",\"phase\":\"%s\",\"slices\":%d,"
-                    "\"checked\":%d,\"misses\":%llu,\"read_bytes\":%llu,\"write_bytes\":%llu,\"resolve_ms\":%.3f}\n",
-                    cells, hot, policy, phase ? "decode8" : "prefill", slices, (end-start)*BUD,
+                    "\"block\":%llu,\"gap\":\"%s\",\"read_runs\":%llu,\"checked\":%d,\"misses\":%llu,\"read_bytes\":%llu,\"write_bytes\":%llu,\"resolve_ms\":%.3f}\n",
+                    cells, hot, policy, phase ? "decode8" : "prefill", slices, (unsigned long long) after.disk_block, gap ? gap : "4",
+                    (unsigned long long) (after.read_runs - before.read_runs), (end-start)*BUD,
                     (unsigned long long) (after.misses - before.misses),
                     (unsigned long long) (after.read_bytes - before.read_bytes),
                     (unsigned long long) (after.write_bytes - before.write_bytes), after.resolve_ms - before.resolve_ms);
@@ -158,6 +161,29 @@ int main(int argc, char** argv) {
     selectors.trace(BUD + batch / 2, batch, false);
     selectors.trace(32768, batch, true);
     selectors.trace(32768, batch, false);
+    if (argc == 2 && (std::string(argv[1]) == "--packed" || std::string(argv[1]) == "--packed-reverse")) {
+        std::vector<int> modes{0, 4, 6, 8};
+        if (std::string(argv[1]) == "--packed-reverse") std::reverse(modes.begin(), modes.end());
+        for (int cells : {131072, 262144, 524288}) {
+            const auto ids = selectors.trace(cells, 1024 + 256, false);
+            for (int gap : modes) {
+                setenv("STRATA_METAL_KV_PACKED", gap ? "1" : "0", 1);
+                setenv("STRATA_METAL_KV_READ_GAP", std::to_string(gap ? gap : 4).c_str(), 1);
+                replay("clock", cells, ids);
+            }
+        }
+    }
+    if (argc == 2 && (std::string(argv[1]) == "--gaps" || std::string(argv[1]) == "--gaps-reverse")) {
+        std::vector<const char*> modes{"4", "2", "1", "0", "auto"};
+        if (std::string(argv[1]) == "--gaps-reverse") std::reverse(modes.begin(), modes.end());
+        for (int cells : {131072, 262144, 524288}) {
+            const auto ids = selectors.trace(cells, 1024 + 256, false);
+            for (const char* gap : modes) {
+                setenv("STRATA_METAL_KV_READ_GAP", gap, 1);
+                replay("clock", cells, ids);
+            }
+        }
+    }
     if (argc == 2 && (std::string(argv[1]) == "--long" || std::string(argv[1]) == "--reverse")) {
         const bool reverse = std::string(argv[1]) == "--reverse";
         for (int cells : {131072, 262144, 524288}) {

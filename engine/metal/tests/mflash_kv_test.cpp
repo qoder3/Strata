@@ -1,4 +1,5 @@
 // Host-only MFlashKV regression. Check every component, including cold partial writes.
+#define STRATA_KV_TEST 1
 #include "engine/mflash_kv.h"
 #include <stdexcept>
 
@@ -63,6 +64,77 @@ uint64_t run(MFlashKv& kv, const char* policy) {
     kv.close();
     return first;
 }
+
+// Restore logical snapshots into the other file layout, including misaligned
+// snapshot chunks, cold reads, layer offsets and a cloned Loop range.
+void convert_snapshot(bool packed_source) {
+    constexpr int layers = 10, hot = 8192, cells = 9216;
+    constexpr int width[] = {256, 256, 32, 32};
+    std::vector<uint8_t> saved[layers][4], pool[layers][4];
+    auto value = [](int qi, int part, int cell) {
+        return (uint32_t) ((qi + 1) * 1000000 + part * 100000 + cell);
+    };
+    MFlashKv kv;
+    std::string err;
+    setenv("STRATA_METAL_KV_POLICY", "clock", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    for (int stage = 0; stage < 2; ++stage) {
+        const bool packed = stage == 0 ? packed_source : !packed_source;
+        setenv("STRATA_METAL_KV_PACKED", packed ? "1" : "0", 1);
+        setenv("STRATA_METAL_KV_READ_GAP", packed ? "6" : "4", 1);
+        check(kv.init(layers, cells, hot, 256, 256, 32, "", err), "snapshot init");
+        check(kv.stats().disk_block == (packed ? 2304 : 4096), "snapshot stride");
+        for (int qi = 0; qi < layers; ++qi) {
+            auto& row = pool[qi];
+            for (int i = 0; i < 4; ++i) row[i].assign(hot * width[i], 0);
+            kv.bind_layer(qi, row[0].data(), row[1].data(), row[2].data(), row[3].data());
+            if (!stage) {
+                int32_t map[512];
+                for (int pos = 0; pos < cells; pos += 512) {
+                    kv.prepare_write(qi, pos, 512, map);
+                    for (int j = 0; j < 512; ++j) {
+                        check(map[j] >= 0 && map[j] < hot, "snapshot map");
+                        for (int i = 0; i < 4; ++i) {
+                            auto* dest = row[i].data() + map[j] * width[i];
+                            const uint32_t v = value(qi, i, pos+j);
+                            for (int u = 0; u < width[i]; u += 4) std::memcpy(dest+u, &v, 4);
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    auto& s = saved[qi][i];
+                    check(kv.snapshot_write(qi, i, 0, s.data(), 73), "first partial restore");
+                    check(kv.snapshot_write(qi, i, 73, s.data()+73, s.size()-73), "remaining restore");
+                }
+            }
+        }
+        if (!stage) {
+            kv.flush_all();
+            kv.clone_range(0, layers-1, 512, 2048);
+        } else {
+            for (int qi = 0; qi < layers; ++qi) {
+                int32_t ids[] = {0, 511, 512, 1025, 1537, 2559, 2560, cells-1};
+                kv.resolve_qids(qi, 1, cells-1, ids, 8, false, true);
+            }
+            check(kv.stats().read_bytes > 0, "restore must access the file");
+        }
+        check(kv.check_io(err), "snapshot I/O");
+        for (int qi = 0; qi < layers; ++qi) for (int i = 0; i < 4; ++i) {
+            std::vector<uint8_t> s(cells * width[i]);
+            check(kv.snapshot_read(qi, i, 0, s.data(), s.size()), "snapshot readback");
+            for (int cell = 0; cell < cells; ++cell) {
+                const bool cloned = qi == layers-1 && cell >= 512 && cell < 2560;
+                const uint32_t v = value(cloned ? 0 : qi, i, cell);
+                for (int u = 0; u < width[i]; u += 4)
+                    check(!std::memcmp(s.data()+cell*width[i]+u, &v, 4), "snapshot data");
+            }
+            if (!stage) saved[qi][i].swap(s);
+            else check(s == saved[qi][i], "changed cross-layout snapshot");
+        }
+        kv.close();
+    }
+}
 }  // namespace
 
 int main() {
@@ -71,7 +143,47 @@ int main() {
     check(run(kv, "clock") == 1, "explicit CLOCK");
     check(run(kv, "reuse") == 0, "frequent block lost");
     std::string err;
+    for (const char* gap : {"0","1","2","3","4","auto"}) {
+        setenv("STRATA_METAL_KV_READ_GAP", gap, 1);
+        check(run(kv,"clock") == 1, "gap parity");
+    }
+    setenv("STRATA_METAL_KV_PACKED", "1", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    for (const char* gap : {"4", "6", "8"}) {
+        setenv("STRATA_METAL_KV_READ_GAP", gap, 1);
+        check(run(kv,"clock") == 1 && kv.stats().disk_block == 64, "packed block parity");
+    }
+    setenv("STRATA_METAL_KV_SSD_CACHE", "0", 1);
+    check(run(kv,"clock") == 1 && kv.stats().disk_block == 4096, "uncached alignment");
+    unsetenv("STRATA_METAL_KV_PACKED");
+    setenv("STRATA_METAL_KV_READ_GAP", "-1", 1);
+    check(!kv.init(1, 16384, 8192, 4, 4, 4, "", err), "invalid gap");
+    unsetenv("STRATA_METAL_KV_READ_GAP");
+    // Corrupt only this test's unlinked temporary file. A failed cache is
+    // unusable until re-init, even after resetting mappings.
+    for (bool writing : {false, true}) {
+        check(kv.init(1, 16384, 8192, 4, 4, 4, "", err), "failure setup");
+        std::vector<int> map(8192), data(8192, 5);
+        kv.bind_layer(0, data.data(), data.data(), data.data(), data.data());
+        kv.prepare_write(0, 0, 256, map.data());
+        if (writing) {
+            const int ro = ::open("/dev/null", O_RDONLY);
+            check(ro >= 0 && ::dup2(ro,kv.test_fd()) >= 0, "read-only fd");
+            ::close(ro);
+            kv.flush_all();
+        } else {
+            kv.flush_all();
+            check(!kv.failed() && !::ftruncate(kv.test_fd(), 16), "truncate");
+            kv.reset_layer(0, false);
+            int32_t ids[] = {0, 40, 80, 120};
+            kv.resolve_qids(0, 1, 255, ids, 4, false, true);
+        }
+        check(!kv.check_io(err) && !kv.snapshot_read(0,0,0,data.data(),4), "I/O failure missed");
+    }
+    kv.close();
     setenv("STRATA_METAL_KV_POLICY", "bad", 1);
     check(!kv.init(1, 16384, 8192, 4, 4, 4, "", err), "invalid policy");
+    convert_snapshot(false);
+    convert_snapshot(true);
     std::puts("MFlashKV host parity PASS");
 }

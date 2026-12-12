@@ -217,3 +217,18 @@ and leaves the server configuration unchanged.
 .venv/bin/python scripts/bench_loop_kv.py --port 10109 --label clock \
   --rows 2048 --engine-log "$ENGINE_LOG" --out clock.jsonl
 ```
+
+## Optional Metal experiments
+
+Keep the same weights, context, Loop settings and hot pool for each comparison.
+Start one profile at a time. Give each one a separate conversation spill directory
+and log. All features below are off by default. Put the environment switches in
+the server config's `env` object and restart that instance.
+
+* `STRATA_METAL_KV_PACKED=1` removes padding from the private MFlashKV file when
+  OS caching is enabled. Persistent snapshot layouts and quantization stay the same.
+  `STRATA_METAL_KV_READ_GAP` accepts 0 to 8 or `auto` (default 4). Try 6 with packing.
+  Run `qsa_kv_bench --packed` and `qsa_kv_bench --packed-reverse` for a one-layer
+  test. Bytes requested from the file can differ from physical SSD traffic.
+  `STRATA_METAL_KV_ADVISE=1` separately enables a macOS read hint for selected
+  upcoming blocks. Keep it off when comparing layouts.

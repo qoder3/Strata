@@ -16,6 +16,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -51,6 +55,15 @@ public:
         }
         // Workers start at generation zero. No previous batch may be seen on re-init.
         job_gen_ = 0;
+        read_gap_ = kMaxReadGap;
+        const char* gap = std::getenv("STRATA_METAL_KV_READ_GAP");
+        if (gap && *gap) {
+            if (std::strcmp(gap, "auto") == 0) read_gap_ = -1;
+            else if (!gap[1] && *gap >= '0' && *gap <= '8') read_gap_ = *gap - '0';
+            else { err = "STRATA_METAL_KV_READ_GAP expects auto or a digit from 0 to 8"; return false; }
+        }
+        io_failed_ = false;
+        read_runs_ = advised_bytes_ = 0;
         hits_ = misses_ = evicts_ = 0;
         flushes_ = read_bytes_ = write_bytes_ = 0;
         resolve_ms_ = 0;
@@ -89,6 +102,13 @@ public:
         ::unlink(path.c_str());
         const char* ecache = std::getenv("STRATA_METAL_KV_SSD_CACHE");
         const bool os_cache = ecache && std::atoi(ecache) != 0;
+        // This file is unlinked and private to a single cache instance. The
+        // external snapshot format is unchanged. Leave uncached I/O aligned.
+        const char* packed = std::getenv("STRATA_METAL_KV_PACKED");
+        if (os_cache && packed && std::strcmp(packed, "1") == 0)
+            blk_disk_bytes_ = raw_blk_bytes_;
+        const char* ahead = std::getenv("STRATA_METAL_KV_ADVISE");
+        advise_ = os_cache && ahead && std::strcmp(ahead, "1") == 0;
 #ifdef F_NOCACHE
         if (!os_cache) ::fcntl(fd_, F_NOCACHE, 1);
 #endif
@@ -302,7 +322,7 @@ public:
             }
             if (!flush_jobs.empty()) run_jobs(flush_jobs);
             for (int s : zero_slots) zero_slot(L, s);
-            if (!read_jobs.empty()) run_jobs(read_jobs);
+            if (!read_jobs.empty()) run_jobs(read_jobs, true);   // sorted miss_blks
             misses_ += (uint64_t) read_jobs.size();
         }
 
@@ -362,6 +382,36 @@ public:
         return std::max(1, t - t0);
     }
 
+    // A hint only. Use the next logical rows already selected by QSA before the GPU
+    // runs the current slice. Never mutate the maps, copy KV or pin/evict a slot here.
+    void advise_next(int qi, int rows, const int32_t* ids, int budget) {
+#ifdef F_RDADVISE
+        if (!advise_ || rows <= 0 || failed()) return;
+        const Layer& l = layers_[(size_t) qi];
+        std::vector<int> blocks;
+        int prev = -1;
+        for (int i = 0; i < std::min(rows, 8) * budget; ++i) {
+            if (ids[i] < 0) continue;
+            const int b = ids[i] >> kBlkShift;
+            if (b == prev || b >= n_logical_blks_) continue;
+            prev = b;
+            if (l.blk_to_slot[b] < 0 && l.blk_on_disk[b]) blocks.push_back(b);
+        }
+        std::sort(blocks.begin(), blocks.end());
+        blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+        int hints = 0;
+        for (size_t i = 0; i < blocks.size() && hints < 8; ) {
+            const int first = blocks[i++];
+            int len = 1;
+            while (i < blocks.size() && blocks[i] == first + len && len < kMaxRunBlks) { ++i; ++len; }
+            if (len < 4) continue;
+            struct radvisory hint{(off_t) disk_off(qi, first), (int) (len * blk_disk_bytes_)};
+            if (::fcntl(fd_, F_RDADVISE, &hint) == 0) advised_bytes_ += hint.ra_count;
+            ++hints;
+        }
+#endif
+    }
+
     // Flush all dirty hot-pool blocks of layer `qi` (or all layers) to the SSD backing file.
     void flush_layer(int qi) {
         if (qi < 0 || qi >= n_qsa_) return;
@@ -409,7 +459,9 @@ public:
             bool any_src_disk = false;
             for (int i = 0; i < cnt; ++i)
                 if (Ls.blk_to_slot[(size_t) (bb + i)] < 0 && Ls.blk_on_disk[(size_t) (bb + i)]) { any_src_disk = true; break; }
-            if (any_src_disk) pread_all(slab.data(), slab_b, disk_off(qi_src, bb));
+            if (any_src_disk) {
+                if (!pread_all(slab.data(), slab_b, disk_off(qi_src, bb), true)) { io_failed_ = true; return; }
+            }
             else std::memset(slab.data(), 0, slab_b);
             for (int i = 0; i < cnt; ++i) {
                 const int b = bb + i;
@@ -431,13 +483,14 @@ public:
                 }
                 Ld.blk_on_disk[(size_t) b] = 1;
             }
-            pwrite_all(slab.data(), slab_b, disk_off(qi_dst, bb));
+            if (!pwrite_all(slab.data(), slab_b, disk_off(qi_dst, bb))) { io_failed_ = true; return; }
         }
     }
 
     // Authoritative linear snapshot read/write for conversation_snapshot.cpp (part: 0=k, 1=v, 2=ksc, 3=vsc).
     // Batches up to 256 blocks (~1 MiB) per aligned F_NOCACHE pread/pwrite so park/restore stays at NVMe line rate.
     bool snapshot_read(int qi, int part, size_t offset, void* dst, size_t n) {
+        if (failed()) return false;
         if (n == 0) return true;
         if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
         const Layer& L = layers_[(size_t) qi];
@@ -490,6 +543,7 @@ public:
     }
 
     bool snapshot_write(int qi, int part, size_t offset, const void* src, size_t n) {
+        if (failed()) return false;
         if (n == 0) return true;
         if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
         Layer& L = layers_[(size_t) qi];
@@ -512,7 +566,7 @@ public:
             for (int i = 0; i < nb; ++i)
                 if (L.blk_on_disk[(size_t) (b0 + i)]) { any_on_disk = true; break; }
             if (any_on_disk) {
-                if (!pread_all(slab.data(), slab_b, disk_off(qi, b0))) return false;
+                if (!pread_all(slab.data(), slab_b, disk_off(qi, b0), true)) return false;
             } else {
                 std::memset(slab.data(), 0, slab_b);
             }
@@ -529,19 +583,31 @@ public:
                 L.blk_on_disk[(size_t) b] = 1;
                 in += take; pos += take; rem -= take;
             }
-            if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) return false;
+            if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) { io_failed_ = true; return false; }
         }
         return true;
     }
 
+    // Sticky until a new backing file is created. Never expose a failed read
+    // to the sampler, even when the I/O happened inside a Metal cut callback.
+    bool failed() const { return io_failed_.load(std::memory_order_relaxed); }
+    bool check_io(std::string& err) const {
+        if (!failed()) return true;
+        err = "MFlashKV backing file I/O failed; reload the engine";
+        return false;
+    }
+#ifdef STRATA_KV_TEST
+    int test_fd() const { return fd_; }
+#endif
     struct Stats {
         uint64_t hits, misses, evicts, flushes, read_bytes, write_bytes;
         double resolve_ms;
+        uint64_t read_runs, advised_bytes, disk_block;
     };
 
     // Snapshot from the caller thread between batches (after run_jobs has joined).
     Stats stats() const {
-        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_};
+        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_, read_runs_, advised_bytes_, blk_disk_bytes_};
     }
 
     void report(FILE* f) const {
@@ -554,6 +620,10 @@ public:
                      (unsigned long long) evicts_, (unsigned long long) flushes_,
                      (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
                      resolve_ms_);
+        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0)
+            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu failed=%d\n",
+                         read_gap_, blk_disk_bytes_, (unsigned long long) read_runs_, (unsigned long long) misses_,
+                         (unsigned long long) advised_bytes_, (int) failed());
     }
 
 private:
@@ -684,12 +754,13 @@ private:
         return victim;
     }
 
-    bool pread_all(void* dst, size_t n, uint64_t off) const {
+    bool pread_all(void* dst, size_t n, uint64_t off, bool sparse_tail = false) const {
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < n) {
             const ssize_t r = ::pread(fd_, p + done, n - done, (off_t) (off + done));
-            if (r < 0) return false;
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0 || (r == 0 && !sparse_tail)) return false;
             if (r == 0) { std::memset(p + done, 0, n - done); return true; }
             done += (size_t) r;
         }
@@ -701,6 +772,7 @@ private:
         size_t done = 0;
         while (done < n) {
             const ssize_t r = ::pwrite(fd_, p + done, n - done, (off_t) (off + done));
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             done += (size_t) r;
         }
@@ -722,11 +794,11 @@ private:
                 std::memcpy(dst + off_ks_, L.ksc + s * len_sc_, len_sc_);
                 std::memcpy(dst + off_vs_, L.vsc + s * len_sc_, len_sc_);
             }
-            pwrite_all(buf.data(), total_b, off);
+            if (!pwrite_all(buf.data(), total_b, off)) { io_failed_ = true; return; }
             write_bytes_.fetch_add(total_b, std::memory_order_relaxed);
             flushes_.fetch_add((uint64_t) r.count, std::memory_order_relaxed);
         } else {
-            pread_all(buf.data(), total_b, off);
+            if (!pread_all(buf.data(), total_b, off)) { io_failed_ = true; return; }
             for (int i = 0; i < r.count; ++i) {
                 const size_t s = (size_t) r.slots[i];
                 const uint8_t* src = buf.data() + (size_t) r.blk_off[i] * blk_disk_bytes_;
@@ -739,9 +811,9 @@ private:
         }
     }
 
-    void run_jobs(std::vector<IoJob>& jobs) {
+    void run_jobs(std::vector<IoJob>& jobs, bool sorted = false) {
         if (jobs.empty()) return;
-        if (jobs.size() > 1) {
+        if (!sorted && jobs.size() > 1) {
             std::sort(jobs.begin(), jobs.end(), [](const IoJob& a, const IoJob& b) {
                 if (a.is_write != b.is_write) return a.is_write < b.is_write;
                 if (a.qi != b.qi) return a.qi < b.qi;
@@ -755,9 +827,13 @@ private:
                 IoRun& prev = runs.back();
                 const int new_span = j.blk - prev.blk0 + 1;
                 const int gap = j.blk - (prev.blk0 + prev.span);
+                // Auto: bridge at most two pages, only when the resulting
+                // read is at least 75% useful. Writes never bridge a gap.
+                const bool near = read_gap_ >= 0 ? gap <= read_gap_ :
+                    (gap <= 2 && 3 * new_span <= 4 * (prev.count + 1));
                 const bool can_merge = prev.is_write == j.is_write && prev.qi == j.qi &&
                                        prev.count < kMaxRunBlks && new_span <= kMaxRunBlks &&
-                                       (j.is_write ? (gap == 0) : (gap >= 0 && gap <= kMaxReadGap));
+                                       (j.is_write ? (gap == 0) : (gap >= 0 && near));
                 if (can_merge) {
                     prev.blk_off[prev.count] = (uint8_t) (j.blk - prev.blk0);
                     prev.slots[prev.count] = j.slot;
@@ -776,6 +852,7 @@ private:
             nr.slots[0] = j.slot;
             runs.push_back(nr);
         }
+        if (!jobs.front().is_write) read_runs_ += runs.size();
         if (runs.size() <= 2) {
             thread_local std::vector<uint8_t> tbuf;
             for (const auto& r : runs) exec_run(r, tbuf);
@@ -836,6 +913,10 @@ private:
     }
 
     static constexpr uint8_t kMaxCredit = 3;
+    std::atomic<bool> io_failed_{false};
+    int read_gap_ = kMaxReadGap;
+    bool advise_ = false;
+    uint64_t read_runs_ = 0, advised_bytes_ = 0;
     bool reuse_ = false;
     int fd_ = -1;
     int n_qsa_ = 0;

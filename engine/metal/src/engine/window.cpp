@@ -2543,6 +2543,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         for (int qi = 0; qi < nq; ++qi)
             kv_ssd_->prepare_write(qi, pos0, Tn, kv_wmap_.as<int32_t>() + (size_t) qi * MAXT);
     }
+    if (kv_ssd_ && !kv_ssd_->check_io(err)) return false;
     const int fold_passes = pend_fold_ > 0 ? pend_fold_passes_ : 0;
     const int base_key = rows_ ? 1000000 + Tn * 2 + (sel ? 1 : 0) + (int) (pend_fold_ * 100)
                                : (((((Tn * 2 + (head ? 1 : 0)) * 2 + hp_) * (MAXT + 1)) + pend_fold_) * 2 + (sel ? 1 : 0)) * 2 +
@@ -2587,6 +2588,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         }
         tp_rg_ = now_ms() - r0;
         last_n_disp_ = (int) c.ds.size();
+        if (kv_ssd_ && !kv_ssd_->check_io(err)) return false;
         return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
     }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
@@ -2680,6 +2682,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     last_gpu_ms_ = 1000.0 * run_ds(cw);
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
+    if (kv_ssd_ && !kv_ssd_->check_io(err)) return false;
     return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
 }
 
@@ -4667,6 +4670,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         pending = false;
     };
     auto run_layer = [&](int l) {
+        if (kv_ssd_ && kv_ssd_->failed()) return;
         const std::string b = "blk." + std::to_string(l) + ".";
         hc_read(b + "hc_attn", pending);
         if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, p.mixed, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2: --draft-tap block-input
@@ -4742,6 +4746,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             if (kv_ssd_ && !qonly) {
                 flush_pg_ds();
                 kv_ssd_->prepare_write(qi, pos0, T, kv_wmap_pg_.as<int32_t>());
+                if (kv_ssd_->failed()) return;
                 D(PP(p.lqsa, "qsa_prep", qsa_c(true, false), qsa_k(true, false)),
                   {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
                    mtl::Arg::B(W_, TN(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "attn_k_norm.weight").offset),
@@ -4779,6 +4784,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 for (int t0 = 0; t0 < T; ) {
                     const int ns = kv_ssd_->plan_prefill_slice(pos0, t0, T, p.qids.as<int32_t>(), G_BUD);
                     kv_ssd_->resolve_qids(qi, ns, pos0 + t0, p.qids.as<int32_t>() + (size_t) t0 * G_BUD, G_BUD, false, true);
+                    if (kv_ssd_->failed()) return;
+                    kv_ssd_->advise_next(qi, T - t0 - ns, p.qids.as<int32_t>() + (size_t) (t0 + ns) * G_BUD, G_BUD);
                     QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
                     if (use_flash) {
                         D(PP(p.lqsa, "qsa_flash", mtl::Constants().b(7, p.k4), "qsa_flash"),
@@ -5001,6 +5008,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         }
     };
     loop_prompt_run(ds, p.R, T, run_layer, pg_materialize, pending);
+    if (kv_ssd_ && !kv_ssd_->check_io(err)) return false;
     // the last layer's write applied to R (the draft layer's K/V read the final residual rows)
     {
         const gguf::Tensor& tn = TN("output_hc_norm.weight");
@@ -5013,6 +5021,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (kv_ssd_) {
         flush_pg_ds();
         kv_ssd_->flush_all();
+        if (!kv_ssd_->check_io(err)) return false;
     } else if (stream_) {
         seg_T_ = T;
         cut_ids_ = p.ids.as<int32_t>();
@@ -5083,6 +5092,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (trace) std::fprintf(stderr, "strata metal: prompt chunk pos %lld, %d rows: %.0f ms (emb=%.1f ple=%.1f)\n",
                             (long long) pos0, T, now_ms() - t0, t_emb1 - t_host0, t_ple1 - t_emb1);
     if (prefill_t1_now_) loop_clone_pass0_state(pos0, T);
+    if (kv_ssd_ && !kv_ssd_->check_io(err)) return false;
     // the window's state after the chunk: the conv history turned, the PLE history and token window advanced
     hp_ = 1 - hp_;
     if (ple_on_) {
