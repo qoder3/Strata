@@ -4608,6 +4608,7 @@ class Service:
         # Opt-in (--loop-direct-t1 / "loop_direct_t1": true): when a looped adapter (--loop-passes N >= 2) is loaded,
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
+        self.stream_progress_events = False
         self.loop_direct_t1 = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
@@ -7372,6 +7373,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
+    # Only long streamed prefill gets data events. Explicit return_progress=false
+    # preserves the first-chunk timing contract of clients that benchmark TTFT.
+    auto_progress = (getattr(svc, "stream_progress_events", False) and req.get("stream")
+                     and "return_progress" not in req)
+    next_progress = time.monotonic() + 15.0
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -7406,7 +7412,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
-            pp = prompt_progress(svc) if want_progress else None
+            due = auto_progress and time.monotonic() >= next_progress
+            pp = prompt_progress(svc) if want_progress or due else None
+            if due and pp is not None:
+                next_progress = time.monotonic() + 15.0
             if pp is not None:
                 yield from first()
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
@@ -7524,6 +7533,8 @@ def structured_chunks(chunks, validator):
 
 # ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+    native_ping = getattr(svc, "stream_progress_events", False) and req.get("stream")
+    next_ping = time.monotonic() + 15.0
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -7537,7 +7548,11 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
                            deferred=deferred):
         if kind == "ping":
-            yield None
+            if native_ping and time.monotonic() >= next_ping:
+                next_ping = time.monotonic() + 15.0
+                yield "ping", {"type": "ping"}
+            else:
+                yield None
             continue
         if kind == "event":
             ev: Event = x
@@ -7792,6 +7807,7 @@ def make_handler(svc: Service):
             usually still succeeds), so a dropped request kept the engine busy until its answer or the whole prompt
             was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
+            watch_start = time.monotonic()
             done = self.watch_done = threading.Event()
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
@@ -7811,6 +7827,11 @@ def make_handler(svc: Service):
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
                     if gone and not done.is_set():
+                        if svc.stream_progress_events:
+                            route = self.path.split("?", 1)[0].rstrip("/")
+                            if route in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                                print(f"[strata] peer closed {route} after {time.monotonic()-watch_start:.1f}s",
+                                      flush=True)
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
                         return
@@ -10398,6 +10419,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
+    svc.stream_progress_events = cfg.get("stream_progress_events", False)
+    if not isinstance(svc.stream_progress_events, bool):
+        ap.error("stream_progress_events must be true or false")
     cfg_direct_t1 = cfg.get("loop_direct_t1")
     if cfg_direct_t1 is not None and not isinstance(cfg_direct_t1, bool):
         raise SystemExit(f'[strata] config "loop_direct_t1" must be true or false, not {cfg_direct_t1!r}')

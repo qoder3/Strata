@@ -148,11 +148,13 @@ def opencode_file(t: Target) -> str:
 
 
 def codex_file(t: Target) -> str:
+    # A cold 512K Metal prompt can take over 1,400 s at 360 tokens/s.
+    idle_ms = 2400000 if (t.model or "").lower().startswith("qwen4") and t.context >= 262144 else 600000
     return (f'model = "{t.model}"\nmodel_provider = "strata"\nmodel_context_window = {t.context}\n'
             f"model_auto_compact_token_limit = {compact_at(t)}\nmodel_reasoning_summary = \"auto\"\napproval_policy = \"never\"\n"
             'sandbox_mode = "workspace-write"\ncheck_for_update_on_startup = false\n\n[model_providers.strata]\n'
             f'name = "Strata (local)"\nbase_url = "{t.base}"\nwire_api = "responses"\nenv_key = "STRATA_API_KEY"\n'
-            "stream_idle_timeout_ms = 600000\n\n[model_providers.strata.capabilities]\nremote_compaction = \"unsupported\"\n")
+            f"stream_idle_timeout_ms = {idle_ms}\n\n[model_providers.strata.capabilities]\nremote_compaction = \"unsupported\"\n")
 
 
 def cline_file(t: Target) -> str:

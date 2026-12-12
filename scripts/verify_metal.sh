@@ -21,7 +21,7 @@ log "2/5 Running C++ Metal unit & parity tests"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
 
 log "3/5 Running Python HTTP & loop-control unit tests"
-PYTHONPATH="$REPO_ROOT/terminal" "$VENV_PY" -m unittest serve.test_loop_controls -v
+PYTHONPATH="$REPO_ROOT/terminal" "$VENV_PY" -m unittest serve.test_loop_controls serve.test_loop_progress -v
 
 log "4/5 Checking preset shell syntax & --dry-run paths"
 bash -n "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh"

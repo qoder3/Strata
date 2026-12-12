@@ -137,7 +137,7 @@ From the repository root, with the weights prepared by setup.sh and an updated M
 DATA="$PWD/models/qwen4-gsq-iq3xxs"
 .venv/bin/python presets/qwen4-gsq-iq3xxs-metal/render_config.py \
   --repo-root "$PWD" --data-dir "$DATA" --mode t3 --molt-r \
-  --loop-cd-omega 0.15 --uncensored --gdn-ckpt-f16 \
+  --loop-cd-omega 0.15 --uncensored --gdn-ckpt-f16 --stream-progress-events \
   --out "$DATA/configs/config-t3-molt.json"
 ```
 
@@ -159,3 +159,15 @@ The benchmark alternates T2 and T3 on six short tasks. The optional lookup uses
 the same longer prompt twice. Compare time to completion and correctness together.
 Each run appends JSON lines. No generated code is run. Run `scripts/verify_metal.sh`
 to check kernel parity with a CPU reference and exercise the server tests.
+
+### Clients waiting for a long prefill
+
+Set `"stream_progress_events": true` in the server config, or use
+`--stream-progress-events` when rendering it. With streaming enabled, chat
+completions emit prompt progress at most once every 15 seconds when progress
+is available. Explicit `return_progress: false` retains the timing of the first
+data chunk. Explicit `true` requests every progress update. Messages emit
+native ping events and Responses already sends response.in_progress.
+A fixed total deadline still needs enough time on the client or proxy.
+For a 524,288-token window, allow room for the response and compact history
+before sending the request. The server never silently discards user messages.

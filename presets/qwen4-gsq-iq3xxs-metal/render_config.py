@@ -82,6 +82,7 @@ def main() -> int:
         help="Optional REAP router mask: none (lossless, default) | 10 | 165 | /path/to/mask.strm",
     )
     ap.add_argument("--molt-r", action="store_true", help="Experimental sparse cross-pass QSA (T2/T3 v4 only)")
+    ap.add_argument("--stream-progress-events", action="store_true", help="Emit API progress events on long streamed prompts")
     ap.add_argument("--no-adaptive", action="store_true", help="Disable Stage 4B Phase-Adaptive Depth on t2/t3")
     ap.add_argument("--no-share-qsa", action="store_true", help="Disable Cross-Loop QSA Sharing (18 -> 10 QSA layers) on t2/t3")
     ap.add_argument("--no-dflash2", action="store_true", help="Disable DFlash 2 speculative decoding")
@@ -275,6 +276,8 @@ def main() -> int:
         "host": args.host,
         "port": args.port,
     }
+    if args.stream_progress_events:
+        cfg["stream_progress_events"] = True
     if use_dflash2:
         cfg["dflash2"] = {"pack": str(dflash2), "tap": "block-input"}
         cfg["user_args"] = user_args
