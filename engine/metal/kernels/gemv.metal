@@ -204,27 +204,62 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     device const uchar* rp[NR];
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
-    for (int u = u0 + li; u < u1; u += LPR) {
-        half q[NR][UNIT];
-        float4 sc[NR];
-        for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
-        half xs[UNIT];
-        float xsum[2];
-        for (int t = 0; t < NTOK; ++t) {
-            X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+    if (NTOK <= 4) {
+        // Explicit compile-time token indices for small windows (1..4) let Metal SROA keep acc[NR][0..3]
+        // in scalar registers without bloating code size on larger windows (5..8).
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            #define GV16_TOK(T) \
+                if (T < NTOK) { \
+                    X16<F>::load(xp + T * int(a.x_stride), s16 + T * s16n, u, xs, xsum); \
+                    for (int r = 0; r < NR; ++r) acc[r][T] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum); \
+                }
+            GV16_TOK(0) GV16_TOK(1) GV16_TOK(2) GV16_TOK(3)
+            #undef GV16_TOK
+        }
+    } else {
+        for (int u = u0 + li; u < u1; u += LPR) {
+            half q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec16<F>::run(rp[r], u, q[r], sc[r], tab);
+            half xs[UNIT];
+            float xsum[2];
+            for (int t = 0; t < NTOK; ++t) {
+                X16<F>::load(xp + t * int(a.x_stride), s16 + t * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            }
         }
     }
     constexpr int RPT = RS * RG * NR;
-    for (int r = 0; r < NR; ++r)
-        for (int t = 0; t < NTOK; ++t) {
-            const float v = lane_sum<LPR>(acc[r][t]);
-            if (KS == 1) {
-                if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
-            } else if (li == 0) {
-                red[(ks * RPT + lrow0 + r) * 8 + t] = v;
-            }
+    if (NTOK <= 4) {
+        for (int r = 0; r < NR; ++r) {
+            #define GV16_RED(T) \
+                if (T < NTOK) { \
+                    const float v = lane_sum<LPR>(acc[r][T]); \
+                    if (KS == 1) { \
+                        if (li == 0 && row0 + r < int(a.n_out)) y[T * int(a.y_stride) + row0 + r] = v; \
+                    } else if (li == 0) { \
+                        red[(ks * RPT + lrow0 + r) * 8 + T] = v; \
+                    } \
+                }
+            GV16_RED(0) GV16_RED(1) GV16_RED(2) GV16_RED(3)
+            #undef GV16_RED
         }
+    } else {
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < NTOK; ++t) {
+                const float v = lane_sum<LPR>(acc[r][t]);
+                if (KS == 1) {
+                    if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
+                } else if (li == 0) {
+                    red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                }
+            }
+    }
     if (KS > 1) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (ks == 0 && li == 0)

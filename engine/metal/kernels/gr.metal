@@ -125,6 +125,144 @@ static inline void grd_acc(device const uchar* w, int nin, int ks, int KS, ushor
     }
 }
 
+// Q8_0 specialization: stream each 32-weight block in four 8-weight chunks, pre-scaling the 8 weights into
+// float4 w0, w1 once outside the token loop (8 FP32 regs instead of 32, zero per-token int8->float casts,
+// 100% FP32 exact).
+template <>
+inline void grd_acc<T_Q8_0>(device const uchar* w, int nin, int ks, int KS, ushort lane, device const float* xn,
+                            thread float* acc, threadgroup const uint*) {
+    const int U = nin / 32, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+    for (int u = u0 + lane; u < u1; u += 32) {
+        device const uchar* b = w + ulong(u) * 34;
+        const float d = rdh(b);
+        device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
+        for (int k = 0; k < 4; ++k) {
+            const ushort4 q = ushort4(p[k]);
+            const float4 w0 = float4(as_type<char4>(q.xy)) * d;
+            const float4 w1 = float4(as_type<char4>(q.zw)) * d;
+            const int off = 32 * u + 8 * k;
+            #define GRD_Q8_TOK(T) \
+                if (T < GR_NTOK) { \
+                    device const float4* xv = (device const float4*)(xn + T * nin + off); \
+                    const float4 p0 = fma(w1, xv[1], w0 * xv[0]); \
+                    acc[T] += (p0.x + p0.y) + (p0.z + p0.w); \
+                }
+            GRD_Q8_TOK(0) GRD_Q8_TOK(1) GRD_Q8_TOK(2) GRD_Q8_TOK(3)
+            GRD_Q8_TOK(4) GRD_Q8_TOK(5) GRD_Q8_TOK(6) GRD_Q8_TOK(7)
+            #undef GRD_Q8_TOK
+        }
+    }
+}
+
+// Multi-row Q8_0 gr_down: each simdgroup computes NR rows simultaneously so every xn load is reused NR times in
+// registers (cutting L1/L2 xn bandwidth by NR x RS).  KS simdgroups K-split the row, RS = SG / KS row-groups per TG.
+// Handles Q8_0 down rows and FI (T_Q8_0 or T_F32) inject rows, 100% FP32 exact.
+template <int SG, int KS, int NR, int FI>
+kernel void gr_down_q8_nr(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                          device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
+                          device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RS = SG / KS;
+    constexpr int RPT = RS * NR;
+    threadgroup float red[KS > 1 ? KS * RPT * 8 : 1];
+    const int ks = sg / RS, rs = sg % RS;
+    const int row0 = (int(tg.x) * RS + rs) * NR;
+    const int lr = int(a.hc_lr), nrows = lr + int(a.hc);
+    const int nin = int(a.hc * a.n_embd);
+    const uint rb = uint(nin / 32 * 34), rbi = uint(nin / fmt<FI>::QK * fmt<FI>::BB);
+    const bool all_q8 = (FI == T_Q8_0) || (row0 + NR <= lr);
+    float acc[NR][8];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < 8; ++t) acc[r][t] = 0.0f;
+    if (all_q8) {
+        device const uchar* rp[NR];
+        for (int r = 0; r < NR; ++r) {
+            const int rr = min(row0 + r, nrows - 1);
+            rp[r] = rr < lr ? w_down + ulong(rr) * rb : w_inject + ulong(rr - lr) * rb;
+        }
+        const int U = nin / 32, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+        for (int u = u0 + lane; u < u1; u += 32) {
+            float sc[NR];
+            device const packed_ushort4* pp[NR];
+            for (int r = 0; r < NR; ++r) {
+                device const uchar* b = rp[r] + ulong(u) * 34;
+                sc[r] = rdh(b);
+                pp[r] = (device const packed_ushort4*)(b + 2);
+            }
+            for (int k = 0; k < 4; ++k) {
+                float4 w0[NR], w1[NR];
+                for (int r = 0; r < NR; ++r) {
+                    const ushort4 q = ushort4(pp[r][k]);
+                    w0[r] = float4(as_type<char4>(q.xy)) * sc[r];
+                    w1[r] = float4(as_type<char4>(q.zw)) * sc[r];
+                }
+                const int off = 32 * u + 8 * k;
+                #define GRDN_TOK(T) \
+                    if (T < GR_NTOK) { \
+                        device const float4* xv = (device const float4*)(xn + T * nin + off); \
+                        const float4 x0 = xv[0], x1 = xv[1]; \
+                        for (int r = 0; r < NR; ++r) { \
+                            const float4 p0 = fma(w1[r], x1, w0[r] * x0); \
+                            acc[r][T] += (p0.x + p0.y) + (p0.z + p0.w); \
+                        } \
+                    }
+                GRDN_TOK(0) GRDN_TOK(1) GRDN_TOK(2) GRDN_TOK(3)
+                GRDN_TOK(4) GRDN_TOK(5) GRDN_TOK(6) GRDN_TOK(7)
+                #undef GRDN_TOK
+            }
+        }
+    } else {
+        threadgroup uint notab[1];
+        for (int r = 0; r < NR; ++r) {
+            const int rr = min(row0 + r, nrows - 1);
+            if (rr < lr) grd_acc<T_Q8_0>(w_down + ulong(rr) * rb, nin, ks, KS, lane, xn, acc[r], notab);
+            else grd_acc<FI>(w_inject + ulong(rr - lr) * rbi, nin, ks, KS, lane, xn, acc[r], notab);
+        }
+    }
+    for (int r = 0; r < NR; ++r) {
+        const int row = row0 + r;
+        #define GRDN_RED(T) \
+            if (T < GR_NTOK) { \
+                const float v = simd_sum(acc[r][T]); \
+                if (KS == 1) { \
+                    if (lane == 0 && row < nrows) { \
+                        if (row < lr) { \
+                            const float z = v / float(a.hc); \
+                            lo[T * lr + row] = z / (1.0f + exp(-z)); \
+                        } else { \
+                            inject[T * int(a.hc) + row - lr] = v; \
+                        } \
+                    } \
+                } else if (lane == 0) { \
+                    red[(ks * RPT + rs * NR + r) * 8 + T] = v; \
+                } \
+            }
+        GRDN_RED(0) GRDN_RED(1) GRDN_RED(2) GRDN_RED(3)
+        GRDN_RED(4) GRDN_RED(5) GRDN_RED(6) GRDN_RED(7)
+        #undef GRDN_RED
+    }
+    if (KS > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0 && lane < GR_NTOK) {
+            const int t = lane;
+            for (int r = 0; r < NR; ++r) {
+                const int row = row0 + r;
+                if (row < nrows) {
+                    float v = 0.0f;
+                    for (int k = 0; k < KS; ++k) v += red[(k * RPT + rs * NR + r) * 8 + t];
+                    if (row < lr) {
+                        const float z = v / float(a.hc);
+                        lo[t * lr + row] = z / (1.0f + exp(-z));
+                    } else {
+                        inject[t * int(a.hc) + row - lr] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // the same sums with the loads of two units in flight (units u and u + 32 decoded before either is combined): the lane order and the
 // per-token addition order are grd_acc's (A then B), so every bit is the same; only the memory latencies overlap.  A lane has 1-2 units here.
 template <int F>
@@ -183,10 +321,15 @@ kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uch
         if (rr < int(a.hc_lr)) grd_acc<F>(w_down + ulong(rr) * rb, nin, ks, KS, lane, xn, acc, notab);
         else grd_acc<FI>(w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks, KS, lane, xn, acc, notab);
     }
-    for (int t = 0; t < GR_NTOK; ++t) {
-        const float v = simd_sum(acc[t]);
-        if (lane == 0) red[(ks * RS + rs) * 8 + t] = v;
-    }
+    // Reduce acc[0..GR_NTOK-1] with compile-time indices so acc stays in scalar registers (no thread-local spill)
+    #define GRD_RED(T) \
+        if (T < GR_NTOK) { \
+            const float v = simd_sum(acc[T]); \
+            if (lane == 0) red[(ks * RS + rs) * 8 + T] = v; \
+        }
+    GRD_RED(0) GRD_RED(1) GRD_RED(2) GRD_RED(3)
+    GRD_RED(4) GRD_RED(5) GRD_RED(6) GRD_RED(7)
+    #undef GRD_RED
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ks == 0 && lane < GR_NTOK && row < nrows) {
         const int t = lane;
@@ -279,11 +422,82 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     }
 }
 
+// LPR = 1 Q8_0 gr_up: 64 threads (2 simdgroups) per threadgroup covering 4 streams x 16 cols (grid = N / 16).
+// Every lane owns one complete row of w_up, so all 32 lanes in a simdgroup read the exact same lo[t][32*u..32*u+31]
+// in lockstep (100% uniform L1 broadcast, zero lane_sum, zero lo_tg bank conflicts, 2.5 KB threadgroup memory).
+kernel void gr_up_q8_l1(device const uchar* w_up [[buffer(0)]], device const float* lo [[buffer(1)]],
+                        device const float* xn [[buffer(2)]], device float* xp [[buffer(3)]],
+                        constant GrArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float gate[8][4][16];
+    threadgroup float msum[8][16];
+    const int n = int(a.n_embd), lr = int(a.hc_lr), U = lr / 32;
+    const int c = tid >> 4, dl = tid & 15;
+    const int d = int(tg.x) * 16 + dl;
+    device const uchar* w = w_up + ulong(c * n + d) * uint(U * 34);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int u = 0; u < U; ++u) {
+        device const uchar* b = w + ulong(u) * 34;
+        const float sc = rdh(b);
+        device const packed_ushort4* p = (device const packed_ushort4*)(b + 2);
+        for (int k = 0; k < 4; ++k) {
+            const ushort4 q = ushort4(p[k]);
+            const float4 w0 = float4(as_type<char4>(q.xy)) * sc;
+            const float4 w1 = float4(as_type<char4>(q.zw)) * sc;
+            const int off = 32 * u + 8 * k;
+            #define GRU1_TOK(T) \
+                if (T < GR_NTOK) { \
+                    device const float4* xv = (device const float4*)(lo + T * lr + off); \
+                    const float4 p0 = fma(w1, xv[1], w0 * xv[0]); \
+                    acc[T] += (p0.x + p0.y) + (p0.z + p0.w); \
+                }
+            GRU1_TOK(0) GRU1_TOK(1) GRU1_TOK(2) GRU1_TOK(3)
+            GRU1_TOK(4) GRU1_TOK(5) GRU1_TOK(6) GRU1_TOK(7)
+            #undef GRU1_TOK
+        }
+    }
+    #define GRU1_ST(T) if (T < GR_NTOK) gate[T][c][dl] = 1.0f / (1.0f + exp(-acc[T]));
+    GRU1_ST(0) GRU1_ST(1) GRU1_ST(2) GRU1_ST(3)
+    GRU1_ST(4) GRU1_ST(5) GRU1_ST(6) GRU1_ST(7)
+    #undef GRU1_ST
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int j = tid & 15;
+    const int dd = int(tg.x) * 16 + j;
+    const int hc = int(a.hc);
+    const uint plane = a.n_tok * uint(n);
+    const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                          0.00006103515625f};
+    const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+    for (int t = tid >> 4; t < GR_NTOK; t += 4) {
+        float m = 0.0f;
+        for (int cc = 0; cc < hc; ++cc) m = fma(xn[(t * hc + cc) * n + dd], gate[t][cc][j], m);
+        m = m / float(hc);
+        device float* raw = xp + t * n + dd;
+        raw[0] = m;
+        raw[plane] = m * q2s[j & 7];
+        raw[2 * plane] = m * p4s[j & 3];
+        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        if (xh16) put_x16(xp, plane, t * n + dd, j, m);
+        msum[t][j] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int t = tid >> 4; t < GR_NTOK; t += 4) {
+        if (j == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+            xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+        }
+    }
+}
+
 #define GRD(S, K) template [[host_name("gr_down_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_BF16, T_BF16>) gr_down_f<S, K, T_BF16, T_BF16>; \
     template [[host_name("gr_down_bf16f_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_BF16, T_F32>) gr_down_f<S, K, T_BF16, T_F32>; \
     template [[host_name("gr_down_q8_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_Q8_0, T_Q8_0>) gr_down_f<S, K, T_Q8_0, T_Q8_0>; \
     template [[host_name("gr_down_q8f_" #S "_" #K)]] kernel decltype(gr_down_f<S, K, T_Q8_0, T_F32>) gr_down_f<S, K, T_Q8_0, T_F32>;
 GRD(8, 8) GRD(8, 4) GRD(4, 4) GRD(4, 2) GRD(16, 16) GRD(16, 8)
+#define GRDN(S, K, R) template [[host_name("gr_down_q8_" #S "_" #K "_r" #R)]] kernel decltype(gr_down_q8_nr<S, K, R, T_Q8_0>) gr_down_q8_nr<S, K, R, T_Q8_0>; \
+    template [[host_name("gr_down_q8f_" #S "_" #K "_r" #R)]] kernel decltype(gr_down_q8_nr<S, K, R, T_F32>) gr_down_q8_nr<S, K, R, T_F32>;
+GRDN(4, 2, 2)
 template [[host_name("gr_up")]] kernel decltype(gr_up_f<T_BF16>) gr_up_f<T_BF16>;
 template [[host_name("gr_up_q8")]] kernel decltype(gr_up_f<T_Q8_0>) gr_up_f<T_Q8_0>;
 // the prefetching variants (the engine's default; STRATA_METAL_HCLD=0 keeps the originals above)

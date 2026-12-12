@@ -70,24 +70,29 @@ int main(int argc, char** argv) {
         }
     }
     const int MAXT = 8;
-    // GR_DOWN=SG_KS selects gr_down's variant (default 8_8: 8 simdgroups split one row)
+    // GR_DOWN=SG_KS[_rNR] selects gr_down's variant (default 8_8: 8 simdgroups split one row)
     const std::string grd = std::getenv("GR_DOWN") ? std::getenv("GR_DOWN") : "8_8";
-    int grd_sg = 8, grd_ks = 8;
-    std::sscanf(grd.c_str(), "%d_%d", &grd_sg, &grd_ks);
-    const int grd_rs = grd_sg / grd_ks;
+    int grd_sg = 8, grd_ks = 8, grd_nr = 1;
+    std::sscanf(grd.c_str(), "%d_%d_r%d", &grd_sg, &grd_ks, &grd_nr);
+    const int grd_rs = (grd_sg / grd_ks) * grd_nr;
+    const bool upl1 = q8 && std::getenv("GR_UP_L1") != nullptr;
+    const bool f16 = std::getenv("GR_F16") != nullptr;
     mtl::Buffer R = cx.alloc(4 * MAXT * NIN), R0 = cx.alloc(4 * MAXT * NIN), bo = cx.alloc(4 * MAXT * N),
                 inj = cx.alloc(4 * MAXT * HC), xn = cx.alloc(4 * MAXT * NIN), lo = cx.alloc(4 * MAXT * LR),
-                injo = cx.alloc(4 * MAXT * HC), xp = cx.alloc(4 * (4 * MAXT * N + MAXT * N / 16)),
-                xr = cx.alloc(4 * (4 * MAXT * N + MAXT * N / 16));
+                injo = cx.alloc(4 * MAXT * HC),
+                xp = cx.alloc(4 * (4 * MAXT * N + MAXT * N / 16) + 6 * MAXT * N),
+                xr = cx.alloc(4 * (4 * MAXT * N + MAXT * N / 16) + 6 * MAXT * N);
     for (int i = 0; i < MAXT * NIN; ++i) R0.as<float>()[i] = rng.sym() * 2.0f;
     for (int i = 0; i < MAXT * N; ++i) bo.as<float>()[i] = rng.sym();
     for (int i = 0; i < MAXT * HC; ++i) inj.as<float>()[i] = rng.sym() * 3.0f;
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
     int fails = 0;
     for (int nt : ntoks) {
+        mtl::Constants c = mtl::Constants().i(1, nt);
+        if (f16) c.b(25, true);
         mtl::Pipeline pn = cx.pipeline(lib, "gr_norm"),
-                      pd = cx.pipeline(lib, std::string(q8 ? (injf ? "gr_down_q8f_" : "gr_down_q8_") : (injf ? "gr_down_bf16f_" : "gr_down_")) + grd, mtl::Constants().i(1, nt)),
-                      pu = cx.pipeline(lib, q8 ? "gr_up_q8" : "gr_up", mtl::Constants().i(1, nt));
+                      pd = cx.pipeline(lib, std::string(q8 ? (injf ? "gr_down_q8f_" : "gr_down_q8_") : (injf ? "gr_down_bf16f_" : "gr_down_")) + grd, c),
+                      pu = cx.pipeline(lib, upl1 ? "gr_up_q8_l1" : (q8 ? "gr_up_q8" : "gr_up"), c);
         for (int apply = 0; apply < 2; ++apply) {
             GrArgs a{N, HC, LR, (uint32_t)nt, (uint32_t)apply, 1e-6f};
             std::memcpy(R.ptr, R0.ptr, R.bytes);
@@ -118,7 +123,7 @@ int main(int argc, char** argv) {
                     f.args = {mtl::Arg::B(W, o + wd_bytes + wi_bytes), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(xp),
                               mtl::Arg::V(a)};
                     f.grid[0] = N / 16;
-                    f.tg[0] = 256;
+                    f.tg[0] = upl1 ? 64 : 256;
                     ds.push_back(f);
                 }
             };

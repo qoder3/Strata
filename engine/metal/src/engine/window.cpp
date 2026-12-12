@@ -1712,6 +1712,7 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     else if (n_in == 640) { L = 8; Rr = 1; S = 4; K = 1; }
     else if (n_out <= 640 || ty == ref::Q2_0 || ty == ref::BF16) { L = 32; Rr = 1; S = 4; K = 1; }
     static const bool gyro_tiles = !(std::getenv("STRATA_METAL_GYRO_TILES") && std::string(std::getenv("STRATA_METAL_GYRO_TILES")) == "0");   // off: the A/B arm
+    static const bool dense_tiles = !(std::getenv("STRATA_METAL_DENSE_TILES") && std::string(std::getenv("STRATA_METAL_DENSE_TILES")) == "0");   // off: the A/B arm
     if (gyro_dense_ && gyro_tiles && ntok >= 2) {
         // Gyro's dense weights are Q5_K / Q6_K / Q8_0 (3.6 GB a token).  gemv_parity --one on the M4, 2 tokens: Q5_K 2560->10240
         // 261 us with 16,1,4,1 against 210 with 2,1,4,1 (-20%), 2560->6144 158 -> 129, 6144->2560 162 -> 139, 2560->12288
@@ -1719,6 +1720,23 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
         if (ty == ref::Q5_K && n_in == 2560 && n_out >= 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q5_K && n_in == 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q8_0 && n_in == 640) { L = 4; Rr = 2; S = 4; K = 1; }
+    } else if (dense_tiles && f16_enc_ && x.n == n_in && ntok >= 2) {
+        // Multi-token dense K-quant / IQ4_XS / Q8_0 tiles on gemv16 (NR = 2 reuses each x load across 2 rows; smaller L
+        // raises L1 broadcast of x across more rows/simdgroup).  gemv_parity --one on M4 Pro (ntok = 4): Q5_K 2048->8192
+        // 135.6 -> 77.8 us (-42.6%), 4096->2048 88.8 -> 41.0 us (-53.8%), Q4_K 4096->2048 84.5 -> 39.8 us (-52.9%),
+        // IQ4_XS 2048->8192 93.9 -> 64.2 us (-31.6%), Q6_K 2048->32768 385.0 -> 300.4 us (-22.0%, bitwise L=16).
+        if (ty == ref::Q5_K || ty == ref::Q4_K) {
+            if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::IQ4_XS) {
+            if (n_in <= 2560 && n_out >= 8192) { L = ntok >= 3 ? 2 : 16; Rr = 2; S = 4; K = 1; }
+            else if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::Q6_K) {
+            if (n_in <= 4096 && n_out >= 2048) { L = 16; Rr = 2; S = 4; K = 1; }
+        } else if (ty == ref::Q8_0) {
+            if (n_in == 512 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+        }
     }
     {
         // windows of several tokens: NR rows a lane share each x load (the window's cost is its x traffic).  The sums
@@ -1802,22 +1820,26 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
-    const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
-                        : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
+    static const bool hc_fast = !(std::getenv("STRATA_METAL_HC_FAST") && std::string(std::getenv("STRATA_METAL_HC_FAST")) == "0");   // off: the A/B arm
+    const bool q8_dn_fast = q8 && hc_fast && !hcld && ntok >= 2;
+    const char* dn = q8_dn_fast ? (injf ? "gr_down_q8f_4_2_r2" : "gr_down_q8_4_2_r2")
+                     : q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
+                          : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
-    d2.tg[0] = 256;
+    d2.grid[0] = q8_dn_fast ? (LR + HC + 3) / 4 : LR + HC;
+    d2.tg[0] = q8_dn_fast ? 128 : 256;
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
+    const bool q8_up_fast = q8u && hc_fast && !hcld && ntok >= 2 && HC == 4;
+    const char* up = q8_up_fast ? "gr_up_q8_l1" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
     d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok)), x16k(std::string(up) + "#" + std::to_string(ntok)));
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
     d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
     d3.grid[0] = N / 16;
-    d3.tg[0] = 256;
+    d3.tg[0] = q8_up_fast ? 64 : 256;
     push(ds, d3);
     cur_inj_ = 1 - cur_inj_;
 }
@@ -2518,7 +2540,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         {
             static const int kt = std::getenv("STRATA_METAL_KPROF") ? std::atoi(std::getenv("STRATA_METAL_KPROF")) : 0;
             static int seen = 0;
-            if (kt == Tn && head && ++seen == 20 && !stream_) kprof(c.ds, Tn);
+            if (kt == Tn && head && ++seen == 10) kprof(c.ds, Tn);
             static const int st = std::getenv("STRATA_METAL_STEPPROF") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF")) : 0;
             static int seen2 = 0;
             static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
@@ -3893,20 +3915,23 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
                mtl::Arg::B(xn_), mtl::Arg::V(a)};
     d1.grid[0] = HC; d1.grid[1] = ntok; d1.tg[0] = 256;
     push(ds, d1);
+    static const bool hc_fast = !(std::getenv("STRATA_METAL_HC_FAST") && std::string(std::getenv("STRATA_METAL_HC_FAST")) == "0");
+    const bool q8_fast = q8 && hc_fast && ntok >= 2;
     mtl::Dispatch d2;
-    const char* dn = q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+    const char* dn = q8_fast ? "gr_down_q8_4_2_r2" : (q8 ? "gr_down_q8_8_8" : "gr_down_8_8");
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(WB, tdn.offset), mtl::Arg::B(WB, tin.offset), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_out), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC; d2.tg[0] = 256;
+    d2.grid[0] = q8_fast ? (LR + HC + 3) / 4 : LR + HC; d2.tg[0] = q8_fast ? 128 : 256;
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8 ? "gr_up_q8" : "gr_up";
+    const bool q8_up_fast = q8_fast && HC == 4;
+    const char* up = q8_up_fast ? "gr_up_q8_l1" : (q8 ? "gr_up_q8" : "gr_up");
     d3.p = P(lib_, up, mtl::Constants().i(1, ntok), std::string(up) + "#" + std::to_string(ntok));
     GrArgs au = a;
     au.n_tok = MAXT;
     d3.args = {mtl::Arg::B(WB, tup.offset), mtl::Arg::B(lo_), mtl::Arg::B(xn_), mtl::Arg::B(out.b), mtl::Arg::V(au)};
-    d3.grid[0] = N / 16; d3.tg[0] = 256;
+    d3.grid[0] = N / 16; d3.tg[0] = q8_up_fast ? 64 : 256;
     push(ds, d3);
 }
 
