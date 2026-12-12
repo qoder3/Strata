@@ -225,6 +225,13 @@ Start one profile at a time. Give each one a separate conversation spill directo
 and log. All features below are off by default. Put the environment switches in
 the server config's `env` object and restart that instance.
 
+* `STRATA_METAL_DF2_STATS=1` logs per-request counts by Loop depth, source and
+  verification width. `STRATA_METAL_DF2_COST=1` adapts ordinary DFlash 2 windows
+  up to width 8 after timing at least 32 rounds in that context range and depth.
+  The engine skips resizing while the built-in draft table is calibrating.
+  For a short A/B test, set `"draft_costs": false` at the config root on both
+  servers and confirm that the adaptive run logs a nonzero `changed` count.
+  Compare time per correct answer and acceptance at a fixed token budget.
 * `STRATA_METAL_KV_PACKED=1` removes padding from the private MFlashKV file when
   OS caching is enabled. Persistent snapshot layouts and quantization stay the same.
   `STRATA_METAL_KV_READ_GAP` accepts 0 to 8 or `auto` (default 4). Try 6 with packing.

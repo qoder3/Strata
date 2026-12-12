@@ -710,6 +710,18 @@ public:
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
                              t == 8 ? "prompt rows" : "decode", win_ms_[t] / win_n_[t], win_gpu_[t] / win_n_[t]);
     }
+    void df2_cost_sample(int64_t pos, int32_t token, int& depth, double& wait, uint64_t& kv) const {
+        depth = lp_ ? active_loop_passes() : 1;
+        if (loop_adaptive_ && depth > 1) {
+            bool thinking = pos > 0 && (size_t) pos <= think_after_.size() && think_after_[pos - 1];
+            if (token == think_start_id_) thinking = true;
+            if (token == think_end_id_) thinking = false;
+            if (!thinking || pos > adaptive_skip_pos_) depth = 1;
+        }
+        wait = st_ ? st_->wait_ms() : 0.;
+        kv = kv_ssd_ ? kv_ssd_->stats().read_bytes : 0;
+    }
+    int last_depth() const { return lp_ && !adaptive_t1_ ? active_loop_passes() : 1; }
     void kv_ssd_report(FILE* f) const {
         if (kv_ssd_) kv_ssd_->report(f);
     }
@@ -5253,6 +5265,11 @@ void window_destroy(void* w) {
         g_the_window = nullptr;
         window_register(nullptr);
     }
+}
+void window_df2_cost(int64_t pos, int32_t token, int& depth, double& wait, uint64_t& kv, bool completed) {
+    if (!g_the_window) return;
+    g_the_window->df2_cost_sample(pos, token, depth, wait, kv);
+    if (completed) depth = g_the_window->last_depth();
 }
 void window_stream_on_request_end() {
     if (const char* s = std::getenv("STRATA_METAL_KV_SSD_STATS"); s && std::atoi(s) != 0 && g_the_window) {

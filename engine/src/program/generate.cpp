@@ -151,6 +151,9 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#ifdef STRATA_GPU_METAL
+#include "strata/spec/df2_cost.hpp"
+#endif
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
@@ -226,6 +229,7 @@ void window_loop_set_request(int passes, float cd_omega, bool cd_thinking);
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+void window_df2_cost(int64_t, int32_t, int&, double&, uint64_t&, bool);
 void window_stream_on_request_end(); // metal/src/engine/window.cpp: STRATA_METAL_DUMP_PROFILE / STRATA_METAL_STREAM_STATS
 int64_t window_adaptive_skip_pos();  // metal/src/engine/window.cpp: earliest pos where Phase-Adaptive Depth skipped pass 1..T-1
 }
@@ -17094,6 +17098,15 @@ int main(int argc, char** argv) {
         static const bool draft_log = std::getenv("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
         static const bool draft_keep_off = std::getenv("STRATA_DRAFT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
+#ifdef STRATA_GPU_METAL
+        const auto df2_enabled = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && std::strcmp(v, "1") == 0;
+        };
+        const bool df2_cost = df2_enabled("STRATA_METAL_DF2_COST");
+        const bool df2_stats = df2_enabled("STRATA_METAL_DF2_STATS");
+        strata::spec::Df2Cost df2_prices;
+#endif
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
@@ -23668,6 +23681,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
+#ifdef STRATA_GPU_METAL
+            strata::spec::Df2Cost::Totals df2_totals;
+#endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -23800,6 +23816,23 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
+#ifdef STRATA_GPU_METAL
+                // Only a plain DFlash2 window can be resized. Suffix lookup,
+                // warm-up, forced windows, MTP and chained proposals stay intact.
+                const bool measure_df2 = (df2_cost || df2_stats) && req_df2 && draft_on && !first_window &&
+                    !merged && !gated_proposal && !win_forced && !dc_learning && !chain_n && !sfx_pad;
+                const int base_width = T;
+                int df2_depth = 1;
+                double df2_wait = 0;
+                uint64_t df2_kv = 0;
+                if (measure_df2) {
+                    strata::metal_engine::window_df2_cost(p, x, df2_depth, df2_wait, df2_kv, false);
+                    if (df2_cost && !from_sfx && o.draft_conf > 0 && !dc_calib && !df2_trace) {
+                        const int cap = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) dprob.size()+1), o.max_context-p);
+                        T = df2_prices.select(df2_depth, p, T, cap, dprob.data());
+                    }
+                }
+#endif
                 const int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -24211,6 +24244,19 @@ int main(int argc, char** argv) {
                     std::fprintf(df2_trace, "\n");
                     tr_k = 0;
                 }
+#ifdef STRATA_GPU_METAL
+                if (measure_df2) {
+                    double wait = 0;
+                    uint64_t kv = 0;
+                    strata::metal_engine::window_df2_cost(p, x, df2_depth, wait, kv, true);
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now()-round0).count();
+                    const double stall = std::max(0., wait-df2_wait);
+                    if (df2_stats) df2_totals.record(df2_depth, from_sfx, T, a, T != base_width, ms, stall,
+                                                    kv >= df2_kv ? kv - df2_kv : 0);
+                    if (df2_cost && !from_sfx && !eos && produced_n < cap_now())
+                        df2_prices.observe(df2_depth, p, T, ms, stall);
+                }
+#endif
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
@@ -24231,6 +24277,9 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+#ifdef STRATA_GPU_METAL
+            if (df2_stats && req_df2) df2_totals.report(stderr, n);
+#endif
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];

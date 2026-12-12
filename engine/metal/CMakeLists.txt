@@ -66,6 +66,8 @@ foreach(src ${STRATA_METAL_TESTS})
   # Host tests run without a Metal device or model.
   if(t STREQUAL "moe_tile_grid_test")
     add_test(NAME moe_tile_grid COMMAND moe_tile_grid_test)
+  elseif(t STREQUAL "df2_cost_test")
+    add_test(NAME df2_cost COMMAND df2_cost_test)
   elseif(t STREQUAL "mflash_kv_test")
     add_test(NAME mflash_kv COMMAND mflash_kv_test)
   endif()
