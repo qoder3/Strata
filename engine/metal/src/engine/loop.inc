@@ -509,6 +509,12 @@ void Window::loop_ensure_rows(int rows) {
     L.rms_ns = cx_->alloc((size_t) 4 * rows * HC);
     L.rms_d = cx_->alloc((size_t) 4 * rows * HC);
     L.tmp = cx_->alloc((size_t) 4 * rows * kLoopMaxRank);
+    if (molt_r_) {
+        for (auto& bank : molt_banks_) {
+            if (bank.handle) cx_->free(bank);
+            bank = cx_->alloc((size_t) rows * 4 * 2 * G_KV * sizeof(float));
+        }
+    }
     L.rows_cap = rows;
     if (had_m0 || req_cd_omega_ != 0.0f) L.m0 = cx_->alloc(rbytes);
 }
@@ -524,6 +530,30 @@ void Window::loop_shrink_rows() {
     wcache_.clear();
     loop_ensure_rows(MAXT);
     if (had_m0) loop_ensure_m0(MAXT);
+}
+
+void Window::molt_save(std::vector<mtl::Dispatch>& ds, int slot, const mtl::Buffer& k, const mtl::Buffer& v,
+                       size_t kn, const QsaArgs& a) {
+    mtl::Dispatch d;
+    d.p = P(lqsa_, "qsa_molt_save", qsa_c(), "qsa_molt_save#" + qsa_k());
+    d.args = {mtl::Arg::B(k), mtl::Arg::B(v), mtl::Arg::B(W_, kn), mtl::Arg::B(cs_), mtl::Arg::B(mrope_),
+              mtl::Arg::B(molt_banks_[pass_ & 1], (size_t) slot * 2 * G_KV * sizeof(float)), mtl::Arg::V(a)};
+    d.grid[0] = G_QKV; d.grid[1] = a.n_tok; d.tg[0] = G_QD;
+    nb_ = false;
+    push(ds, d);
+    if (rec_) rec_->push_back({(int) ds.size() - 1, 0});   // refresh RoPE position on graph reuse
+}
+
+void Window::molt_fold(std::vector<mtl::Dispatch>& ds, int slot, const mtl::Buffer& q, const mtl::Buffer& part,
+                       int start, int count) {
+    mtl::Dispatch d;
+    d.p = P(lqsa_, "qsa_molt_fold", {}, "qsa_molt_fold");
+    d.args = {mtl::Arg::B(q, (size_t) start * G_QOUT * sizeof(float)),
+              mtl::Arg::B(molt_banks_[(pass_ - 1) & 1], (size_t) start * 8 * G_KV * sizeof(float)),
+              mtl::Arg::B(part), mtl::Arg::V((uint32_t) slot)};
+    d.grid[0] = G_QH; d.grid[1] = count; d.tg[0] = 32;
+    nb_ = false;
+    push(ds, d);
 }
 
 int Window::loop_next_layer(int l) const {

@@ -114,3 +114,48 @@ To enable the calibrated CJK-tail router mask (`mask_reap_10.strm` or `mask_reap
 | `build_draft_vocab.py` | Deterministic zero-CJK EN+Code+RU DFlash 2 draft vocab builder |
 | `render_config.py` | Portable RAM-aware config generator (`t1`, `t2`, `t3`, 256K–1M) |
 | `setup.sh` / `run.sh` | One-command turnkey setup and server lifecycle scripts |
+
+## Experimental sparse cross-pass attention on Metal
+
+The optional `--molt-r` flag of `render_config.py` enables an inference experiment
+inspired by [MoLT-R](https://github.com/hustvl/MoLT). Use the v4 adapter with
+core layers 12–27, no layer LoRAs, and two or three passes. The default is off.
+This is a sparse variant for existing Strata weights. It does not implement MoLT-KV or U-MoLT.
+
+At layers 15, 19, 23 and 27 each later pass can attend to keys and values from
+the other three layers of the previous pass at the same token position.
+Each extra score gets a log(1/8) bias. The usual softmax normalization and gate
+are retained. The two scratch banks hold only the current window or prompt chunk.
+With 1,024 prompt rows and a KV width of 512 they occupy 32 MiB in total.
+Only the extra core passes use split-K attention in the flash prompt preset.
+The original GDN state, shared temporal KV cache, DFlash2 and cvec remain in use.
+A T1 request bypasses all cross-pass reads. No extra weights or training are required to run the experiment.
+
+From the repository root, with the weights prepared by setup.sh and an updated Metal build:
+
+```bash
+DATA="$PWD/models/qwen4-gsq-iq3xxs"
+.venv/bin/python presets/qwen4-gsq-iq3xxs-metal/render_config.py \
+  --repo-root "$PWD" --data-dir "$DATA" --mode t3 --molt-r \
+  --loop-cd-omega 0.15 --uncensored --gdn-ckpt-f16 \
+  --out "$DATA/configs/config-t3-molt.json"
+```
+
+Override `--binary` and `--loop-adapter` if the files live elsewhere. Start the
+resulting config on an idle machine using `run.sh` with `--config`. Confirm
+`experimental sparse MoLT-R active` in the engine log. The generated profile
+uses a separate spill directory and log. Keep a separate spill directory for
+each build or mode when preserving old checkpoints, since the engine removes
+incompatible sessions in its own directory during startup.
+
+To compare a dedicated T3 server with and without the experiment, run once per
+profile, changing the label and using an empty output file for a fresh study:
+
+```bash
+.venv/bin/python scripts/bench_loop_molt.py --port 10101 --label baseline --long --out results.jsonl
+```
+
+The benchmark alternates T2 and T3 on six short tasks. The optional lookup uses
+the same longer prompt twice. Compare time to completion and correctness together.
+Each run appends JSON lines. No generated code is run. Run `scripts/verify_metal.sh`
+to check kernel parity with a CPU reference and exercise the server tests.

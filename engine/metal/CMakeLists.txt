@@ -90,7 +90,8 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME prompt_workspace_growth
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompt_workspace.py"
-      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>"
+      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" "$<TARGET_FILE:mtl_rt_core>"
+      --geometry-dir "${CMAKE_BINARY_DIR}/strata_geometry"
       --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
   set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()

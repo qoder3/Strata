@@ -597,3 +597,58 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
         xp[4 * plane + uint(t) * (n / 16) + d / 16] = s0 + s1;
     }
 }
+
+// Sparse MoLT-R experiment. Scratch is [token][4 core layers][K,V][kv head][dim].
+// No global history, position changes or indexer updates. Inputs are the projections
+// of this pass, even when the temporal KV cache belongs to pass zero.
+kernel void qsa_molt_save(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                          device const float* kn [[buffer(2)]], device const float2* cs [[buffer(3)]],
+                          device const int* mtab [[buffer(4)]], device float* bank [[buffer(5)]],
+                          constant QsaArgs& a [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8], row[QD];
+    const uint i = (tg.y * QKV + tg.x) * QD + tid;
+    float key = norm_rope(k[i], 0.0f, kn, row, part, tid, sg, lane, QD, a.eps,
+                          cs, a.pos_base + a.pos0 + tg.y, true, mtab);
+    float val = v[i];
+#ifdef STRATA_KV_K4
+    key = fwht256_tg(key, row, tid, lane);
+    val = fwht256_tg(val, row, tid, lane);
+#endif
+    // The host binds the first row at the selected layer's byte offset.
+    const uint out = (tg.y * 8 * QKV + tg.x) * QD + tid;
+    bank[out] = key;
+    bank[out + QKV * QD] = val;
+}
+
+// Fold three other layers into split-K partial zero, before the usual log-sum-exp
+// merge, inverse rotation and output gate. One SIMD group owns an entire head.
+// The extra keys get a 1/8 prior to limit changes to the pretrained distribution.
+kernel void qsa_molt_fold(device const float* q [[buffer(0)]], device const float* bank [[buffer(1)]],
+                          device float* part [[buffer(2)]], constant uint& self_idx [[buffer(3)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = tg.x, t = tg.y, g = h / (QH / QKV);
+    constexpr uint chunks = (QBUDGET + QCH - 1) / QCH;
+    device float* p = part + (t * chunks * QH + h) * (QD + 2);
+    device const float* query = q + (t * QH + h) * QD;
+    float m = p[QD], z = p[QD + 1], acc[8];
+    for (uint j = 0; j < 8; ++j) acc[j] = p[j * 32 + lane];
+    for (uint r = 0; r < 4; ++r) {
+        if (r == self_idx) continue;
+        device const float* key = bank + ((t * 4 + r) * 2 * QKV + g) * QD;
+        float dot = 0.0f;
+        for (uint j = 0; j < 8; ++j) {
+            const uint d = j * 32 + lane;
+            dot = fma(query[d], key[d], dot);
+        }
+        const float s = simd_sum(dot) * 0.0625f - 2.079441542f;
+        const float next = max(s, m), old = exp(m - next), w = exp(s - next);
+        for (uint j = 0; j < 8; ++j)
+            acc[j] = fma(w, key[QKV * QD + j * 32 + lane], old * acc[j]);
+        z = fma(old, z, w);
+        m = next;
+    }
+    for (uint j = 0; j < 8; ++j) p[j * 32 + lane] = acc[j];
+    if (lane == 0) { p[QD] = m; p[QD + 1] = z; }
+}

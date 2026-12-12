@@ -424,22 +424,25 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         } else {
             const int qi = loop_qi(l);
             const bool qonly = loop_qsa_qonly();
+            const int ms = molt_slot(l);
+            const bool save_kv = ms >= 0 && pass_ + 1 < active_loop_passes();
             dq(T(bl + "attn_q.weight"), b.Wq);
-            if (!qonly) {
+            if (!qonly || save_kv) {
                 dq(T(bl + "attn_k.weight"), b.Wk);
                 dq(T(bl + "attn_v.weight"), b.Wv);
-                dq(T(bl + "indexer.k_proj.weight"), b.Wik);
+                if (!qonly) dq(T(bl + "indexer.k_proj.weight"), b.Wik);
             }
             dq(T(bl + "indexer.q_proj.weight"), b.Wiq);
             dq(T(bl + "attn_output.weight"), b.Wout);
             gemm(b.mixh, b.Wq, b.qfull, nT, G_QFULL, N);
-            if (!qonly) {
+            if (!qonly || save_kv) {
                 gemm(b.mixh, b.Wk, b.kcur, nT, G_KV, N);
                 gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N);
-                gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
+                if (!qonly) gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
             }
             gemm(b.mixh, b.Wiq, b.iqr, nT, G_IQR, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) nT, eps_};
+            if (save_kv) molt_save(ds, ms, b.kcur, b.vcur, T(bl + "attn_k_norm.weight").offset, a);
             D(P_(b.lqsa, "qsa_prep", qsa_c(false, qonly), qsa_k(false, qonly)),
               {mtl::Arg::B(b.qfull), mtl::Arg::B(b.kcur), mtl::Arg::B(b.vcur), mtl::Arg::B(b.iqr), mtl::Arg::B(b.ikr),
                mtl::Arg::B(W_, T(bl + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(bl + "attn_k_norm.weight").offset),
@@ -476,6 +479,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                           mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, G_QKV, 256, nT);
             }
+            if (ms >= 0 && pass_ > 0) molt_fold(ds, ms, b.qcur, b.part, 0, nT);
             static const bool mergeh = [] { const char* e = std::getenv("STRATA_PROMPT_MERGEH"); return !(e && std::string(e) == "0"); }();
             if (mergeh) {   // the merge writes the fp16 operand directly (bitwise the same halves)
                 D(P_(b.lqsa, "qsa_merge_h"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.xqh), mtl::Arg::V(a)}, G_QH, nT, 256);

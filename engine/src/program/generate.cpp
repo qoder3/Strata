@@ -1469,7 +1469,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -14562,6 +14562,17 @@ int main(int argc, char** argv) {
                         const char* esq = std::getenv("STRATA_METAL_LOOP_SHARE_QSA");
                         const int share_qsa = esq ? std::atoi(esq) : 0;
                         if (share_qsa > 0) c.switches.push_back({"metal_loop_share_qsa", share_qsa});
+                        // Sessions depend on the prompt schedule and cross-pass reads as well as depth.
+                        auto loop_env = [](const char* name) -> int64_t {
+                            const char* s = std::getenv(name);
+                            return s ? std::atoll(s) : 0;
+                        };
+                        const auto tail = std::max<int64_t>(0, loop_env("STRATA_METAL_LOOP_PREFILL_TAIL"));
+                        c.switches.push_back({"metal_loop_tail", tail});
+                        c.switches.push_back({"metal_loop_prefill_t1", tail > 0 || loop_env("STRATA_METAL_LOOP_PREFILL_T1") != 0});
+                        c.switches.push_back({"metal_loop_share_qids", share_qsa == 1 && loop_env("STRATA_METAL_LOOP_SHARE_QIDS") != 0});
+                        c.switches.push_back({"metal_loop_adaptive", loop_env("STRATA_METAL_LOOP_ADAPTIVE") != 0});
+                        c.switches.push_back({"metal_sparse_molt_r_v1", loop_env("STRATA_METAL_MOLT_R") != 0});
                     }
                 }
 #endif

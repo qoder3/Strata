@@ -455,6 +455,15 @@ private:
     int loop_core_q_idx(int l) const;
     int loop_core_q_idx_from_qi(int qi) const;
     bool loop_qsa_qonly() const;
+    bool molt_r_ = false;
+    mtl::Buffer molt_banks_[2];   // even/odd pass scratch, never in a checkpoint
+    int molt_slot(int l) const {
+        return molt_r_ && !adaptive_t1_ && !prefill_t1_now_ && active_loop_passes() > 1 ? loop_core_q_idx(l) : -1;
+    }
+    void molt_save(std::vector<mtl::Dispatch>& ds, int slot, const mtl::Buffer& k, const mtl::Buffer& v,
+                   size_t kn, const QsaArgs& a);
+    void molt_fold(std::vector<mtl::Dispatch>& ds, int slot, const mtl::Buffer& q, const mtl::Buffer& part,
+                   int start, int count);
     std::vector<std::pair<int, int>> gdn_slots() const;
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
     int loop_gdn_slots_for(int passes) const;
@@ -1316,7 +1325,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (sx_on_) lsx_ = cx_->compile({"sk_codes.metal", "q4m_moe.metal"}, "");
     }
     if (strata::kernels::cvec().loaded()) cvec_sync_buffers();
+    if (const char* mode = std::getenv("STRATA_METAL_MOLT_R")) {
+        if (std::string(mode) != "0" && std::string(mode) != "1") { err = "STRATA_METAL_MOLT_R expects 0 or 1"; return false; }
+        molt_r_ = std::atoi(mode) == 1;
+    }
     if (loop_adapter_wanted() && !loop_open(err)) return false;
+    if (molt_r_) {
+        int lo, hi, passes;
+        if (!loop_core_info(lo, hi, passes) || !loop_prompt_ok() || G_QI != 4 || G_QD != 256 ||
+            lo != 12 || hi != 28 || passes < 2) {
+            err = "MoLT-R needs a v4 Looped adapter without layer LoRAs, core [12,28), QSA stride 4 and T>=2";
+            return false;
+        }
+        std::fprintf(stderr, "strata metal: experimental sparse MoLT-R active, QSA 15/19/23/27, prior 1/8\n");
+    }
     if (lp_) {
         if (const char* esq = std::getenv("STRATA_METAL_LOOP_SHARE_QSA"); esq && *esq) {
             const int m = std::atoi(esq);
@@ -1938,14 +1960,18 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     } else {
         const int qi = loop_qi(l);
         const bool qonly = loop_qsa_qonly();
+        const int ms = molt_slot(l);
+        const bool save_kv = ms >= 0 && pass_ + 1 < active_loop_passes();
         const int cq = (loop_share_qids_ && !rows_ && qids_core_.ptr) ? loop_core_q_idx(l) : -1;
         const bool reuse_qids = (cq >= 0 && pass_ >= 1);
         gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, G_QFULL, ntok);
-        if (!qonly) {
+        if (!qonly || save_kv) {
             nb_ = true;
             gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
             nb_ = true;
             gemv(ds, T(b + "attn_v.weight"), XA_, vcur_, G_KV, ntok);
+        }
+        if (!qonly) {
             nb_ = true;
             gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
         }
@@ -1954,11 +1980,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
         }
         loop_lora(ds, l, kQsaQ, XA_.b, N, qfull_, 0, G_QFULL, ntok);
-        if (!qonly) {
+        if (!qonly || save_kv) {
             loop_lora(ds, l, kQsaK, XA_.b, N, kcur_, 0, G_KV, ntok);
             loop_lora(ds, l, kQsaV, XA_.b, N, vcur_, 0, G_KV, ntok);
         }
         QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
+        if (save_kv) molt_save(ds, ms, kcur_, vcur_, T(b + "attn_k_norm.weight").offset, a);
         mtl::Dispatch d;
         const bool rw = rows_;   // (batch slots: pos0 is the highest row's cell, the rows have their own in rinfo_)
         const mtl::Constants rc = mtl::Constants().b(30, true);
@@ -2036,6 +2063,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         at.tg[0] = 256;
         push(ds, at);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
+        if (ms >= 0 && pass_ > 0) molt_fold(ds, ms, qcur_, part_, 0, ntok);
         mtl::Dispatch m;
         m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
         QsaArgs am = a;
@@ -4347,7 +4375,8 @@ bool Window::prompt_gemm_init(std::string& err) {
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
-    p.QS = std::min(C, 256);
+    // Only the later core passes need split-K partials in the flash preset.
+    p.QS = std::min(C, molt_r_ ? 16 : 256);
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
@@ -4423,7 +4452,7 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
         p.qcur = F32(MT * G_QOUT); p.qcurh = F16(MT * G_QOUT); p.qidx = F32(MT * G_IH * G_ID); p.scores = F32(MT * (size_t) MB);
         p.qids = AB(4 * MT * G_BUD);
-        p.part = p.flash ? F32(16) : F32((size_t) p.QS * G_QCHUNKS * G_QH * (G_QD + 2));
+        p.part = (p.flash && !molt_r_) ? F32(16) : F32((size_t) p.QS * G_QCHUNKS * G_QH * (G_QD + 2));
         p.XQ = F32(4 * MT * G_QOUT + 3 * (size_t) p.QS * G_QOUT + MT * G_QOUT / 16); p.xqh = F16(MT * G_QOUT);
         p.logits = F32(MT * nexp_); p.ids = AB(4 * MT * TOPK); p.wts = F32(MT * TOPK);
         p.bcnt = AB(4 * (size_t) p.nblk_max * nexp_); p.boff = AB(4 * (size_t) p.nblk_max * nexp_);
@@ -4683,22 +4712,27 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         } else {
             const int qi = loop_qi(l);
             const bool qonly = loop_qsa_qonly();
+            const int ms = molt_slot(l);
+            const bool save_kv = ms >= 0 && pass_ + 1 < active_loop_passes();
+            const bool read_kv = ms >= 0 && pass_ > 0;
+            const bool use_flash = p.flash && !read_kv;
             dq(TN(b + "attn_q.weight"), p.Wq);
-            if (!qonly) {
+            if (!qonly || save_kv) {
                 dq(TN(b + "attn_k.weight"), p.Wk);
                 dq(TN(b + "attn_v.weight"), p.Wv);
-                dq(TN(b + "indexer.k_proj.weight"), p.Wik);
+                if (!qonly) dq(TN(b + "indexer.k_proj.weight"), p.Wik);
             }
             dq(TN(b + "indexer.q_proj.weight"), p.Wiq);
             dq(TN(b + "attn_output.weight"), p.Wout);
             gemm(p.mixh, p.Wq, p.qfull, T, G_QFULL, N);
-            if (!qonly) {
+            if (!qonly || save_kv) {
                 gemm(p.mixh, p.Wk, p.kcur, T, 512, N);
                 gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
-                gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
+                if (!qonly) gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
             }
             gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
+            if (save_kv) molt_save(ds, ms, p.kcur, p.vcur, TN(b + "attn_k_norm.weight").offset, a);
             if (kv_ssd_ && !qonly) {
                 flush_pg_ds();
                 kv_ssd_->prepare_write(qi, pos0, T, kv_wmap_pg_.as<int32_t>());
@@ -4730,7 +4764,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             }
             D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids), mtl::Arg::V(a)}, T, 1, 1024);
             if (kv_ssd_) {
-                if (p.flash) {
+                if (use_flash) {
                     const uint32_t nq = (uint32_t) T * G_QOUT;
                     D(PP(p.lqsa, "qsa_q_f16"), {mtl::Arg::B(p.qcur), mtl::Arg::B(p.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                 }
@@ -4740,7 +4774,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                     const int ns = kv_ssd_->plan_prefill_slice(pos0, t0, T, p.qids.as<int32_t>(), G_BUD);
                     kv_ssd_->resolve_qids(qi, ns, pos0 + t0, p.qids.as<int32_t>() + (size_t) t0 * G_BUD, G_BUD, false, true);
                     QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
-                    if (p.flash) {
+                    if (use_flash) {
                         D(PP(p.lqsa, "qsa_flash", mtl::Constants().b(7, p.k4), "qsa_flash"),
                           {mtl::Arg::B(p.qcurh, (size_t) t0 * G_QOUT * 2), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                            mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4),
@@ -4755,6 +4789,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                        mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                        mtl::Arg::B(p.qids, (size_t) ts * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(ass)},
                               G_QCHUNKS, G_QKV, 256, (uint32_t) nss);
+                            if (read_kv) molt_fold(ds, ms, p.qcur, p.part, ts, nss);
                             D(PP(p.lqsa, "qsa_merge"), {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) ts * G_QFULL * 4),
                                                         mtl::Arg::B(p.XQ, (size_t) ts * G_QOUT * 4), mtl::Arg::V(ass)}, G_QH, nss, 256);
                         }
@@ -4762,8 +4797,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                     flush_pg_ds();
                     t0 += ns;
                 }
-                if (!p.flash) act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
-            } else if (p.flash) {
+                if (!use_flash) act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
+            } else if (use_flash) {
                 const uint32_t nq = (uint32_t) T * G_QOUT;
                 D(PP(p.lqsa, "qsa_q_f16"), {mtl::Arg::B(p.qcur), mtl::Arg::B(p.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                 D(PP(p.lqsa, "qsa_flash", mtl::Constants().b(7, p.k4), "qsa_flash"),
@@ -4779,6 +4814,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(as)},
                       G_QCHUNKS, G_QKV, 256, (uint32_t) ns);
+                    if (read_kv) molt_fold(ds, ms, p.qcur, p.part, t0, ns);
                     D(PP(p.lqsa, "qsa_merge"), {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) t0 * G_QFULL * 4),
                                                 mtl::Arg::B(p.XQ, (size_t) t0 * G_QOUT * 4), mtl::Arg::V(as)}, G_QH, ns, 256);
                 }

@@ -81,6 +81,7 @@ def main() -> int:
         default="none",
         help="Optional REAP router mask: none (lossless, default) | 10 | 165 | /path/to/mask.strm",
     )
+    ap.add_argument("--molt-r", action="store_true", help="Experimental sparse cross-pass QSA (T2/T3 v4 only)")
     ap.add_argument("--no-adaptive", action="store_true", help="Disable Stage 4B Phase-Adaptive Depth on t2/t3")
     ap.add_argument("--no-share-qsa", action="store_true", help="Disable Cross-Loop QSA Sharing (18 -> 10 QSA layers) on t2/t3")
     ap.add_argument("--no-dflash2", action="store_true", help="Disable DFlash 2 speculative decoding")
@@ -120,8 +121,12 @@ def main() -> int:
     profile = Path(args.profile).resolve() if args.profile else data / "expert-profile-en-code-ru.bin"
     cvec = Path(args.cvec).resolve() if args.cvec else data / "qwen4-35b-a3b-cvec-nht.gguf"
     mmproj = Path(args.mmproj).resolve() if args.mmproj else data / "mmproj-F16.gguf"
-    spill_dir = data / "spill"
+    if args.molt_r and args.mode == "t1":
+        ap.error("--molt-r requires --mode t2 or t3")
+    spill_dir = data / ("spill-molt-r" if args.molt_r else "spill")
     log_name = {"t1": "gsq-iq3xxs-t1.log", "t2": "gsq-iq3xxs-looped-t2.log", "t3": "gsq-iq3xxs-looped-t3.log"}[args.mode]
+    if args.molt_r:
+        log_name = log_name.replace(".log", "-molt-r.log")
     log_path = data / "logs" / log_name
 
     # Resolve optional REAP mask
@@ -252,6 +257,9 @@ def main() -> int:
         "t3": f"Qwen4-35B-A3B-GSQ-RCO-{quant_label}-Looped-T3",
     }[args.mode]
 
+    if args.molt_r:
+        env["STRATA_METAL_MOLT_R"] = "1"
+        model_name += "-Sparse-MoLT-R"
     cfg: dict = {
         "exe": str(binary),
         "args": engine_args,

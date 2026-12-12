@@ -26,7 +26,8 @@ def section(text, first, last):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", required=True)
-    parser.add_argument("--runtime", type=pathlib.Path, required=True)
+    parser.add_argument("--runtime", type=pathlib.Path, nargs="+", required=True)
+    parser.add_argument("--geometry-dir", type=pathlib.Path)
     parser.add_argument("--build-dir", type=pathlib.Path, required=True)
     parser.add_argument("--source-ref", help="source revision for a negative control")
     parser.add_argument("--drain-allocation-pools", action="store_true")
@@ -43,7 +44,7 @@ def main():
     window = read("metal/src/engine/window.cpp")
     chain = read("metal/src/engine/prompt_chain.inc")
     buffers = section(window, "struct PromptBufs {", "// The vision path")
-    geometry = section(window, "constexpr int N =", "constexpr int P_MAXE")
+    geometry = section(window, "constexpr int N =", "struct GemvArgs {")
     constants = section(chain, "constexpr int PC_QB", "struct PcDqArgs")
     # pc_setup alone: main defines further Window members after it (pc_kprof)
     start = chain.index("bool Window::pc_setup(int C)")
@@ -99,9 +100,15 @@ struct Window {
     int64_t max_cells_ = 131200;
     bool had_on_ = false;
     bool layout_k4 = false;
-    int nexp_ = 512;
+    int nexp_ = NEXP;
     bool mtp_on_ = false;
     bool mtp_ovl_ = false;
+    bool kv_v4_ = false, kv_k4_ = false, idx_f16_ = false;
+    bool sx_on_ = false;
+    int lmm_ = -1;
+    // This fixture has no adapter. Fail if it ever requests adapter scratch.
+    bool lp_ = false;
+    void loop_ensure_rows(int) { std::abort(); }
     gguf::Tensor gate;
     gguf::File f_;   // no tensors: kq_down_prelude gives the default prelude
     // Metadata-only fixtures; no M5 kernels or Gyro model are executed.
@@ -230,7 +237,8 @@ int main() {
         "@DRAIN@": "true" if args.drain_allocation_pools else "false",
         "@OPTIONAL_MIXR@": " ".join(
             f"if ({cond}buffer == &w.pb_.{name}) continue;"
-            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""))
+            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""),
+                               ("GU", "!w.pb_.sxmm && "))
             if name in names),
         "@LAYOUT_CHECK@": layout_check,
     }
@@ -243,7 +251,9 @@ int main() {
         source.write_text(harness, encoding="utf-8")
         subprocess.run([
             args.cxx, "-std=c++20", "-O1", "-fobjc-arc",
-            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve()),
+            *(["-I", str(args.geometry_dir)] if args.geometry_dir else []),
+            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source),
+            *(str(lib.resolve()) for lib in args.runtime),
             "-framework", "Metal", "-framework", "Foundation", "-o", str(binary),
         ], check=True)
         return subprocess.run([str(binary)]).returncode
