@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +84,15 @@ class ResearchRun(unittest.TestCase):
             code = research_run.main(["--compare", str(d / "a.json"), str(d / "out.json")])
         self.assertEqual(code, 0, buf.getvalue())
         self.assertIn("3 answers identical, 0 differ", buf.getvalue())
+
+    def test_auto_and_incomplete(self):
+        req = research_run.request_body("doc", "question", "joined", "auto", 16, None)
+        self.assertEqual(req["strata_prefix"], {"auto": True})
+        chunk = b'data: {"choices":[{"delta":{"content":"x"}}]}\n'
+        for suffix in (b'', b'data: {"choices":[{"finish_reason":"length"}]}\ndata: [DONE]\n'):
+            with patch.object(research_run.urllib.request, "urlopen", return_value=io.BytesIO(chunk + suffix)):
+                with self.assertRaises(RuntimeError):
+                    research_run.ask(self.url, req, {}, 2)
 
 
 if __name__ == "__main__":

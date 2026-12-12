@@ -6212,6 +6212,11 @@ class Service:
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
                 self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
                 write_temporary(combined, [p for p, _ in encoded])
+        # Qwen4 document reuse is opt-in. An explicit request, including null
+        # to disable it, always wins over the service default.
+        if (req is not None and "strata_prefix" not in req and getattr(self, "document_prefix", False)
+                and self.family == "qwen4" and not force):
+            req["strata_prefix"] = {"auto": True}
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -6226,7 +6231,11 @@ class Service:
                 req["strata_prefix"] = {"messages": count}
                 auto_prefix = True
         if req is not None and req.get("strata_prefix") is not None:
+            document_auto = req["strata_prefix"] == {"auto": True}
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, had_images or gguf_images)
+            if document_auto and not req["strata_prefix"]:
+                # A second prepare (e.g. without thinking) must not see an invalid empty spec.
+                req["strata_prefix"] = None
             if self.inkling and not inkling_shared_ok:
                 if req["strata_prefix"]:
                     print("[strata] strata_prefix ignored: this Inkling engine does not advertise shared_prefix=1", flush=True)
@@ -6258,6 +6267,39 @@ class Service:
         {"tokens": N} (what the engine's `pin=N` takes: always a prefix of the prompt's ids, the tokenizer's merge across
         the boundary included), or {} when the prefix cannot be marked (said in the log: the request is never refused for
         it).  A malformed field is a 400."""
+        if isinstance(spec, dict) and set(spec) == {"auto"}:
+            if spec["auto"] is not True:
+                raise ValueError("strata_prefix.auto must be true")
+            # No implicit cuts in ordinary chat, tool calls or multimodal turns.
+            if self.family != "qwen4" or has_images or tools or len(ids) < 8192:
+                return {}
+            start = 0
+            while start < len(messages) and messages[start].get("role") in ("system", "developer"):
+                start += 1
+            turns = messages[start:]
+            if not turns or any(m.get("role") != "user" or not isinstance(m.get("content"), str)
+                                or m.get("tool_calls") for m in turns):
+                return {}
+            doc = turns[0]["content"]
+            if len(turns) == 2 and turns[1]["content"].strip():
+                boundary = {"messages": start + 1}
+            elif len(turns) == 1:
+                # Require an explicit question label. Do not infer document
+                # ends from arbitrary paragraphs, markdown or tool output.
+                cut = max(doc.rfind("\n\nQuestion:"), doc.rfind("\n\nВопрос:"))
+                if cut < 0 or not doc[cut + 2:].partition(":")[2].strip():
+                    return {}
+                boundary = {"message": start, "chars": cut + 2}
+                doc = doc[:cut]
+            else:
+                return {}
+            if len(doc) < 4096 or self.PREFIX_END in doc:
+                return {}
+            # Use the same re-render, LCP and token-boundary checks as an
+            # explicit pin. No cross-request text or hash table is stored.
+            candidate = self.resolve_prefix(boundary, messages, tools, kwargs, ids)
+            n = candidate.get("tokens", 0)
+            return candidate if n >= 8192 and 0 < len(ids) - n <= 2048 else {}
         keys = ("messages", "message", "chars", "tokens")
         if (not isinstance(spec, dict) or not spec or any(k not in keys for k in spec) or
                 set(spec) not in ({"messages"}, {"tokens"}, {"message", "chars"})):
@@ -6447,6 +6489,8 @@ class Service:
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
         defaults = {**card, **self.sampling_defaults, **self.shared}
+        if sampling and "strata_prefix" in sampling and sampling["strata_prefix"] is None:
+            sampling = {k: v for k, v in sampling.items() if k != "strata_prefix"}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -10235,6 +10279,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    svc.document_prefix = cfg.get("document_prefix") is True
     svc.launch_attestation = launch_attestation
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)

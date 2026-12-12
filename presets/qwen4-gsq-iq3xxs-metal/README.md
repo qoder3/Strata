@@ -239,3 +239,13 @@ the server config's `env` object and restart that instance.
   test. Bytes requested from the file can differ from physical SSD traffic.
   `STRATA_METAL_KV_ADVISE=1` separately enables a macOS read hint for selected
   upcoming blocks. Keep it off when comparing layouts.
+* Qwen4 accepts `"strata_prefix": {"auto": true}` per request. Set
+  `"document_prefix": true` at the config root to opt in for a server.
+  Use two user messages (document, question) or a single message containing
+  the document followed by `\n\nQuestion: ` or `\n\nВопрос: ` and the question.
+  The shared prefix must cover at least 8192 tokens and leave at most 2048 tokens.
+  Chats with assistant messages, tools or images skip auto selection.
+  `"strata_prefix": null` disables it for a request. Only matching tokens are reused.
+  The extra split can affect prefill and generation. Compare answers and both
+  first-token and first-visible-text times with `terminal/tools/research_run.py`
+  using `--prefix off` and `--prefix auto` on fresh instances.

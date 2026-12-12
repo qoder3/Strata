@@ -12,7 +12,8 @@ a change in how the server keeps the document (the shared prefix below) can be c
 --layout split  (the default): the document is the first message, the question the second.
 --layout joined: one message, "document + question" (a client that cannot split them).
 --prefix on: the request carries "strata_prefix" naming the document as the shared prefix (docs/DETAILS.md): the
-server reads it once and every question starts from it.  off: the field is left out.
+server can reuse the shared part. The off setting explicitly disables automatic document pinning.
+--prefix auto: let Qwen4 recognize a long document with a short labelled question, or a split pair.
 --parallel N: N questions at a time (the server needs "parallel": N for them to run together).
 """
 from __future__ import annotations
@@ -27,7 +28,7 @@ import urllib.request
 from pathlib import Path
 
 
-def request_body(doc: str, question: str, layout: str, prefix: bool, max_tokens: int, model: str | None) -> dict:
+def request_body(doc: str, question: str, layout: str, prefix: bool | str, max_tokens: int, model: str | None) -> dict:
     if layout == "joined":
         body = {"messages": [{"role": "user", "content": doc + "\n\nQuestion: " + question + "\nAnswer:"}]}
         if prefix:
@@ -36,29 +37,46 @@ def request_body(doc: str, question: str, layout: str, prefix: bool, max_tokens:
         body = {"messages": [{"role": "user", "content": doc}, {"role": "user", "content": question}]}
         if prefix:
             body["strata_prefix"] = {"messages": 1}
-    body.update(temperature=0, max_tokens=max_tokens, stream=True)
+    if not prefix:
+        body["strata_prefix"] = None
+    if prefix == "auto":
+        body["strata_prefix"] = {"auto": True}
+    body.update(temperature=0, max_tokens=max_tokens, stream=True, stream_options={"include_usage": True})
     if model:
         body["model"] = model
     return body
 
 
 def ask(url: str, body: dict, headers: dict, timeout: float) -> dict:
-    t0 = time.time()
+    t0 = time.monotonic()
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
-    first, parts = None, []
+    first, visible, parts, usage, done, finish = None, None, [], {}, False, None
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:") or line.endswith("[DONE]"):
+            if not line.startswith("data:"):
                 continue
+            if line[5:].strip() == "[DONE]":
+                done = True
+                break
             event = json.loads(line[5:])
+            if event.get("error"):
+                raise RuntimeError("server returned a streaming error")
+            usage = event.get("usage") or usage
             for choice in event.get("choices", []):
+                finish = choice.get("finish_reason") or finish
                 delta = choice.get("delta", {})
                 piece = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
                 if piece and first is None:
-                    first = time.time() - t0
+                    first = time.monotonic() - t0
+                if delta.get("content") and visible is None:
+                    visible = time.monotonic() - t0
                 parts.append(piece)
-    return {"ttft_s": round(first or 0.0, 3), "wall_s": round(time.time() - t0, 2), "text": "".join(parts)}
+    if first is None or not done or finish != "stop":
+        raise RuntimeError(f"incomplete stream (finish={finish!r}, done={done})")
+    return {"prompt": usage.get("prompt_tokens"), "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+            "ttft_s": round(first, 3), "visible_s": round(visible, 3) if visible is not None else None,
+            "wall_s": round(time.monotonic() - t0, 2), "text": "".join(parts)}
 
 
 def run(args) -> dict:
@@ -77,7 +95,7 @@ def run(args) -> dict:
 
         def one(i):
             try:
-                rows[i] = {"q": i, **ask(args.url, request_body(doc, questions[i], args.layout, args.prefix == "on",
+                rows[i] = {"q": i, **ask(args.url, request_body(doc, questions[i], args.layout, "auto" if args.prefix == "auto" else args.prefix == "on",
                                                                   args.max_tokens, args.model), headers, args.timeout)}
             except Exception as e:  # noqa: BLE001 - a failed question is reported, the run goes on
                 rows[i] = {"q": i, "error": repr(e)}
@@ -100,14 +118,17 @@ def run(args) -> dict:
 
 def compare(a_path: str, b_path: str) -> int:
     a, b = (json.loads(Path(p).read_text(encoding="utf-8")) for p in (a_path, b_path))
+    if not a["questions"] or len(a["questions"]) != len(b["questions"]):
+        raise ValueError("expected the same nonzero number of questions")
     same = diff = 0
     for x, y in zip(a["questions"], b["questions"]):
-        if "text" in x and "text" in y:
-            if x["text"] == y["text"]:
-                same += 1
-            else:
-                diff += 1
-                print(f"q{x['q']:02d}: the answers differ")
+        if x.get("q") != y.get("q") or "error" in x or "error" in y or "text" not in x or "text" not in y:
+            raise ValueError("incomplete comparison or failed request")
+        if x["text"] == y["text"]:
+            same += 1
+        else:
+            diff += 1
+            print(f"q{x['q']:02d}: the answers differ")
     print(f"{same} answers identical, {diff} differ; total {a['total_s']} s -> {b['total_s']} s; median first token "
           f"{a.get('first_token_median_after_first_s')} s -> {b.get('first_token_median_after_first_s')} s")
     return 1 if diff else 0
@@ -122,7 +143,7 @@ def main(argv=None) -> int:
     ap.add_argument("--questions", help="a text file, one question per line")
     ap.add_argument("--n", type=int, default=0, help="only the first N questions")
     ap.add_argument("--layout", choices=("split", "joined"), default="split")
-    ap.add_argument("--prefix", choices=("on", "off"), default="on")
+    ap.add_argument("--prefix", choices=("on", "off", "auto"), default="on")
     ap.add_argument("--parallel", type=int, default=1)
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--limit-chars", type=int, default=0, help="use only the first N characters of the document")
