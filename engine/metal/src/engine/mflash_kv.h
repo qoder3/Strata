@@ -15,11 +15,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include <string>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -27,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -90,6 +89,9 @@ public:
         pipe_overlap_ms_ = 0;
         pipe_waves_ = 0;
         warm_restore_ms_ = 0;
+        snap_read_ms_ = 0;
+        snap_write_ms_ = 0;
+        discard_snapshot_stages();
         n_qsa_ = n_qsa;
         max_cells_ = max_cells;
         n_logical_blks_ = (int) ((max_cells + kBlk - 1) / kBlk);
@@ -186,6 +188,7 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
+        discard_snapshot_stages();
         layers_.clear();
     }
 
@@ -227,6 +230,11 @@ public:
 
     void reset_layer(int qi, bool clear_disk_flags = false) {
         if (qi < 0 || qi >= n_qsa_) return;
+        invalidate_read_stage();
+        if (write_stage_.active) {
+            if (clear_disk_flags && write_stage_.qi == qi) clear_write_stage();
+            else flush_write_stage();
+        }
         Layer& L = layers_[(size_t) qi];
         std::fill(L.blk_to_slot.begin(), L.blk_to_slot.end(), -1);
         if (clear_disk_flags) std::fill(L.blk_on_disk.begin(), L.blk_on_disk.end(), 0);
@@ -250,7 +258,11 @@ public:
     // runs across 6 I/O threads straight from hot OS page cache, avoiding multi-second cold-start resolve thrashing
     // on long-context conversation switches. 100% bit-exact; opt-out via STRATA_METAL_KV_WARM_RESTORE=0.
     void warm_range(int qi, int64_t upto) {
-        if (!warm_restore_ || failed() || upto <= 0 || qi < 0 || qi >= n_qsa_) return;
+        if (write_stage_.active) flush_write_stage();
+        if (!warm_restore_ || failed() || upto <= 0 || qi < 0 || qi >= n_qsa_) {
+            if (qi == n_qsa_ - 1 && stages_allocated_) release_snapshot_stages();
+            return;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         Layer& L = layers_[(size_t) qi];
         const int n_blks = std::min(n_logical_blks_, (int) ((upto + kBlk - 1) / kBlk));
@@ -286,11 +298,16 @@ public:
         for (int s : zero_slots_buf_) zero_slot(L, s);
         if (!read_jobs_buf_.empty()) run_jobs(read_jobs_buf_, true);
         warm_restore_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (qi == n_qsa_ - 1 && stages_allocated_) release_snapshot_stages();
     }
 
     // Prepare physical hot-pool cells for `qsa_prep` writing `[pos0, pos0 + Tn)` on layer `qi`.
     // Leaves those blocks pinned in the current `L.epoch` so the following `resolve_qids` never evicts them.
     void prepare_write(int qi, int64_t pos0, int Tn, int32_t* wmap_out) {
+        if (stages_allocated_) {
+            if (write_stage_.active) flush_write_stage();
+            release_snapshot_stages();
+        }
         Layer& L = layers_[(size_t) qi];
         advance_epoch(L);
         const int b0 = (int) (pos0 >> kBlkShift);
@@ -342,6 +359,10 @@ public:
     //              true for subsequent greedy prefill slices after the first.
     void resolve_qids(int qi, int n_tok, int64_t pos0, int32_t* qids, int budget,
                       bool init_identity_if_small, bool new_epoch = false) {
+        if (stages_allocated_) {
+            if (write_stage_.active) flush_write_stage();
+            release_snapshot_stages();
+        }
         const auto t0 = std::chrono::steady_clock::now();
         Layer& L = layers_[(size_t) qi];
         if (new_epoch) advance_epoch(L);
@@ -492,6 +513,8 @@ public:
     // Flush all dirty hot-pool blocks of layer `qi` (or all layers) to the SSD backing file.
     void flush_layer(int qi) {
         if (qi < 0 || qi >= n_qsa_) return;
+        invalidate_read_stage();
+        if (write_stage_.active) flush_write_stage();
         Layer& L = layers_[(size_t) qi];
         std::vector<IoJob> jobs;
         for (int s = 0; s < n_hot_blks_; ++s) {
@@ -505,6 +528,8 @@ public:
     }
 
     void flush_all() {
+        invalidate_read_stage();
+        if (write_stage_.active) flush_write_stage();
         std::vector<IoJob> jobs;
         for (int qi = 0; qi < n_qsa_; ++qi) {
             Layer& L = layers_[(size_t) qi];
@@ -522,6 +547,8 @@ public:
     // Copy logical cells [pos0, pos0 + Tn) from QSA layer `qi_src` to `qi_dst` (opt-in T=1 prefill -> T=3 decode).
     void clone_range(int qi_src, int qi_dst, int64_t pos0, int Tn) {
         if (Tn <= 0 || qi_src == qi_dst || qi_src < 0 || qi_dst < 0 || qi_src >= n_qsa_ || qi_dst >= n_qsa_) return;
+        invalidate_read_stage();
+        if (write_stage_.active) flush_write_stage();
         const int b0 = (int) (pos0 >> kBlkShift);
         const int b1 = (int) ((pos0 + Tn - 1) >> kBlkShift);
         const int nb_tot = b1 - b0 + 1;
@@ -565,57 +592,136 @@ public:
     }
 
     // Authoritative linear snapshot read/write for conversation_snapshot.cpp (part: 0=k, 1=v, 2=ksc, 3=vsc).
-    // Batches up to 256 blocks (~1 MiB) per aligned F_NOCACHE pread/pwrite so park/restore stays at NVMe line rate.
+    // Single-pass parallel staging across the 6 I/O threads:
+    //   * snapshot_read(part=0) reads cold blocks ONCE in parallel slabs and caches cold (V, Ksc, Vsc) in RAM for
+    //     parts 1..3 (eliminates 4x cold-block F_NOCACHE read amplification during spill).
+    //   * snapshot_write(parts 0..3) coalesces all 4 parts of a layer in RAM and writes complete blocks ONCE in
+    //     parallel slabs with zero preads (eliminates 3x full-layer RMW preads + 4x write amplification on restore).
     bool snapshot_read(int qi, int part, size_t offset, void* dst, size_t n) {
         if (failed()) return false;
         if (n == 0) return true;
         if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
+        if (write_stage_.active && !flush_write_stage()) return false;
+        const auto t0 = std::chrono::steady_clock::now();
         const Layer& L = layers_[(size_t) qi];
         const size_t part_blk_len = part_len(part);
         const size_t part_disk_off = part_off(part);
+        const size_t max_part_bytes = (size_t) n_logical_blks_ * part_blk_len;
+        if (offset > max_part_bytes || n > max_part_bytes - offset) return false;
         const uint8_t* hot_base = part_ptr(L, part);
         uint8_t* out = static_cast<uint8_t*>(dst);
-        std::vector<uint8_t> slab;
-        size_t pos = offset, rem = n;
-        while (rem > 0) {
-            const int b = (int) (pos / part_blk_len);
-            const size_t in_blk = pos % part_blk_len;
-            const size_t take = std::min(rem, part_blk_len - in_blk);
-            if (b < 0 || b >= n_logical_blks_) return false;
+
+        const int b0 = (int) (offset / part_blk_len);
+        const int b1 = (int) ((offset + n - 1) / part_blk_len);
+
+        struct ColdRun { int b0, nb; };
+        std::vector<ColdRun> cold_runs;
+
+        const bool use_rcache = (part > 0 && read_stage_.qi == qi && !read_stage_.cold_idx.empty());
+        const uint8_t* rcache_base = use_rcache
+            ? (part == 1 ? read_stage_.v.data() : (part == 2 ? read_stage_.ksc.data() : read_stage_.vsc.data()))
+            : nullptr;
+
+        for (int b = b0; b <= b1; ++b) {
+            const size_t blk_start = (size_t) b * part_blk_len;
+            const size_t in_blk = (b == b0) ? (offset - blk_start) : 0;
+            const size_t take = std::min(part_blk_len - in_blk, (offset + n) - (blk_start + in_blk));
+            const size_t dst_off = (blk_start + in_blk) - offset;
             const int s = L.blk_to_slot[(size_t) b];
             if (s >= 0) {
-                std::memcpy(out, hot_base + (size_t) s * part_blk_len + in_blk, take);
-                out += take; pos += take; rem -= take;
+                std::memcpy(out + dst_off, hot_base + (size_t) s * part_blk_len + in_blk, take);
                 continue;
             }
             if (!L.blk_on_disk[(size_t) b]) {
-                std::memset(out, 0, take);
-                out += take; pos += take; rem -= take;
+                std::memset(out + dst_off, 0, take);
                 continue;
             }
-            // Fast path: coalesce consecutive cold on-disk blocks into one aligned pread slab (up to 256 blocks)
-            if (in_blk == 0 && rem >= part_blk_len) {
-                int nb = 0;
-                const int max_nb = std::min<int>(256, std::min<int>(n_logical_blks_ - b, (int) (rem / part_blk_len)));
-                while (nb < max_nb && L.blk_to_slot[(size_t) (b + nb)] < 0 && L.blk_on_disk[(size_t) (b + nb)]) ++nb;
-                if (nb >= 1) {
-                    const size_t slab_b = (size_t) nb * blk_disk_bytes_;
-                    if (slab.size() < slab_b) slab.resize(slab_b);
-                    if (!pread_all(slab.data(), slab_b, disk_off(qi, b))) return false;
-                    for (int i = 0; i < nb; ++i) {
-                        std::memcpy(out, slab.data() + (size_t) i * blk_disk_bytes_ + part_disk_off, part_blk_len);
-                        out += part_blk_len;
-                    }
-                    const size_t adv = (size_t) nb * part_blk_len;
-                    pos += adv; rem -= adv;
+            if (use_rcache) {
+                const int ci = read_stage_.cold_idx[(size_t) b];
+                if (ci >= 0) {
+                    std::memcpy(out + dst_off, rcache_base + (size_t) ci * part_blk_len + in_blk, take);
                     continue;
                 }
             }
-            if (slab.size() < blk_disk_bytes_) slab.resize(blk_disk_bytes_);
-            if (!pread_all(slab.data(), blk_disk_bytes_, disk_off(qi, b))) return false;
-            std::memcpy(out, slab.data() + part_disk_off + in_blk, take);
-            out += take; pos += take; rem -= take;
+            if (!cold_runs.empty() &&
+                cold_runs.back().b0 + cold_runs.back().nb == b &&
+                cold_runs.back().nb < kSnapChunkBlks) {
+                ++cold_runs.back().nb;
+            } else {
+                cold_runs.push_back({b, 1});
+            }
         }
+
+        if (!cold_runs.empty()) {
+            bool populate_cache = false;
+            if (part == 0) {
+                if (read_stage_.qi != qi) {
+                    clear_read_stage();
+                    read_stage_.qi = qi;
+                    if ((int) read_stage_.cold_idx.size() != n_logical_blks_) {
+                        read_stage_.cold_idx.assign((size_t) n_logical_blks_, -1);
+                    }
+                    const size_t per_blk = len_v_ + 2 * len_sc_;
+                    read_stage_.max_cached_blks = per_blk ? (kMaxReadStageBytes / per_blk) : 0;
+                }
+                size_t add = 0;
+                for (const auto& run : cold_runs) {
+                    for (int i = 0; i < run.nb; ++i) {
+                        const int b = run.b0 + i;
+                        if (read_stage_.cold_idx[(size_t) b] < 0 &&
+                            (size_t) read_stage_.n_cached + add < read_stage_.max_cached_blks) {
+                            ++add;
+                        }
+                    }
+                }
+                if (add > 0) {
+                    const size_t new_n = (size_t) read_stage_.n_cached + add;
+                    read_stage_.v.resize(new_n * len_v_);
+                    read_stage_.ksc.resize(new_n * len_sc_);
+                    read_stage_.vsc.resize(new_n * len_sc_);
+                    for (const auto& run : cold_runs) {
+                        for (int i = 0; i < run.nb; ++i) {
+                            const int b = run.b0 + i;
+                            if (read_stage_.cold_idx[(size_t) b] < 0 &&
+                                (size_t) read_stage_.n_cached < new_n) {
+                                read_stage_.cold_idx[(size_t) b] = read_stage_.n_cached++;
+                            }
+                        }
+                    }
+                    stages_allocated_ = true;
+                }
+                populate_cache = (read_stage_.n_cached > 0);
+            }
+
+            parallel_for_io(cold_runs.size(), [&](size_t idx, std::vector<uint8_t>& slab) {
+                const ColdRun run = cold_runs[idx];
+                const size_t slab_b = (size_t) run.nb * blk_disk_bytes_;
+                if (slab.size() < slab_b) slab.resize(slab_b);
+                if (!pread_all(slab.data(), slab_b, disk_off(qi, run.b0))) {
+                    io_failed_.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                for (int i = 0; i < run.nb; ++i) {
+                    const int b = run.b0 + i;
+                    const uint8_t* blk_p = slab.data() + (size_t) i * blk_disk_bytes_;
+                    const size_t blk_start = (size_t) b * part_blk_len;
+                    const size_t in_blk = (b == b0) ? (offset - blk_start) : 0;
+                    const size_t take = std::min(part_blk_len - in_blk, (offset + n) - (blk_start + in_blk));
+                    const size_t dst_off = (blk_start + in_blk) - offset;
+                    std::memcpy(out + dst_off, blk_p + part_disk_off + in_blk, take);
+                    if (populate_cache) {
+                        const int ci = read_stage_.cold_idx[(size_t) b];
+                        if (ci >= 0) {
+                            std::memcpy(read_stage_.v.data() + (size_t) ci * len_v_, blk_p + off_v_, len_v_);
+                            std::memcpy(read_stage_.ksc.data() + (size_t) ci * len_sc_, blk_p + off_ks_, len_sc_);
+                            std::memcpy(read_stage_.vsc.data() + (size_t) ci * len_sc_, blk_p + off_vs_, len_sc_);
+                        }
+                    }
+                }
+            });
+            if (failed()) return false;
+        }
+        snap_read_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     }
 
@@ -623,8 +729,45 @@ public:
         if (failed()) return false;
         if (n == 0) return true;
         if (qi < 0 || qi >= n_qsa_ || part < 0 || part >= 4) return false;
-        Layer& L = layers_[(size_t) qi];
         const size_t part_blk_len = part_len(part);
+        const size_t max_part_bytes = (size_t) n_logical_blks_ * part_blk_len;
+        if (offset > max_part_bytes || n > max_part_bytes - offset) return false;
+
+        invalidate_read_stage();
+        if (write_stage_.active && write_stage_.qi != qi) {
+            if (!flush_write_stage()) return false;
+        }
+
+        const size_t staged_now = write_stage_.total_bytes();
+        const bool can_stage = (offset == write_stage_.written[(size_t) part]) &&
+                               (staged_now + n <= kMaxWriteStageBytes);
+        if (can_stage) {
+            write_stage_.active = true;
+            write_stage_.qi = qi;
+            stages_allocated_ = true;
+            auto& dst_vec = write_stage_.data[(size_t) part];
+            const size_t old_sz = dst_vec.size();
+            dst_vec.resize(old_sz + n);
+            std::memcpy(dst_vec.data() + old_sz, src, n);
+            write_stage_.written[(size_t) part] = offset + n;
+
+            // Flush immediately once all 4 parts cover the exact same non-zero cell extent.
+            const size_t w0 = write_stage_.written[0];
+            if (w0 > 0 && k_row_b_ > 0 && (w0 % k_row_b_) == 0) {
+                const size_t cells = w0 / k_row_b_;
+                if (write_stage_.written[1] == cells * v_row_b_ &&
+                    write_stage_.written[2] == cells * sc_row_b_ &&
+                    write_stage_.written[3] == cells * sc_row_b_) {
+                    return flush_write_stage();
+                }
+            }
+            return true;
+        }
+
+        // Fallback for non-contiguous offsets or layers larger than kMaxWriteStageBytes.
+        if (write_stage_.active && !flush_write_stage()) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        Layer& L = layers_[(size_t) qi];
         const size_t part_disk_off = part_off(part);
         const uint8_t* in = static_cast<const uint8_t*>(src);
         std::vector<uint8_t> slab;
@@ -635,7 +778,7 @@ public:
             const size_t in_blk0 = pos % part_blk_len;
             int nb = 1;
             if (in_blk0 == 0 && rem >= part_blk_len) {
-                nb = std::min<int>(256, std::min<int>(n_logical_blks_ - b0, (int) (rem / part_blk_len)));
+                nb = std::min<int>(kSnapChunkBlks, std::min<int>(n_logical_blks_ - b0, (int) (rem / part_blk_len)));
             }
             const size_t slab_b = (size_t) nb * blk_disk_bytes_;
             if (slab.size() < slab_b) slab.resize(slab_b);
@@ -662,6 +805,7 @@ public:
             }
             if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) { io_failed_ = true; return false; }
         }
+        snap_write_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     }
 
@@ -699,10 +843,12 @@ public:
                      (unsigned long long) evicts_, (unsigned long long) flushes_,
                      (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
                      resolve_ms_);
-        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0 || warm_restore_ms_ > 0.0)
-            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms warm_restore=%.1f ms failed=%d\n",
+        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0 ||
+            warm_restore_ms_ > 0.0 || snap_read_ms_ > 0.0 || snap_write_ms_ > 0.0)
+            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms warm_restore=%.1f ms snap_rd=%.1f ms snap_wr=%.1f ms failed=%d\n",
                          read_gap_, blk_disk_bytes_, (unsigned long long) read_runs_, (unsigned long long) misses_,
-                         (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_, pipe_overlap_ms_, warm_restore_ms_, (int) failed());
+                         (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_,
+                         pipe_overlap_ms_, warm_restore_ms_, snap_read_ms_, snap_write_ms_, (int) failed());
     }
 
 private:
@@ -745,6 +891,186 @@ private:
 
     static constexpr int kMaxRunBlks = 64;   // up to 256 KiB per coalesced pread/pwrite
     static constexpr int kMaxReadGap = 4;    // coalesce reads separated by <=4 blocks (16 KiB) into 1 NVMe pread
+    static constexpr int kSnapChunkBlks = 256;
+    static constexpr size_t kMaxReadStageBytes = 256ULL << 20;
+    static constexpr size_t kMaxWriteStageBytes = 384ULL << 20;
+
+    struct ReadStage {
+        int qi = -1;
+        std::vector<int32_t> cold_idx;
+        std::vector<uint8_t> v, ksc, vsc;
+        int n_cached = 0;
+        size_t max_cached_blks = 0;
+    };
+
+    struct WriteStage {
+        int qi = -1;
+        bool active = false;
+        std::array<std::vector<uint8_t>, 4> data;
+        std::array<size_t, 4> written = {0, 0, 0, 0};
+        size_t total_bytes() const {
+            return written[0] + written[1] + written[2] + written[3];
+        }
+    };
+
+    void clear_read_stage() {
+        if (read_stage_.n_cached > 0) {
+            std::fill(read_stage_.cold_idx.begin(), read_stage_.cold_idx.end(), -1);
+            read_stage_.v.clear();
+            read_stage_.ksc.clear();
+            read_stage_.vsc.clear();
+            read_stage_.n_cached = 0;
+        }
+        read_stage_.qi = -1;
+    }
+
+    void invalidate_read_stage() {
+        if (read_stage_.qi >= 0) clear_read_stage();
+    }
+
+    void clear_write_stage() {
+        write_stage_.active = false;
+        write_stage_.qi = -1;
+        write_stage_.written = {0, 0, 0, 0};
+        for (auto& d : write_stage_.data) d.clear();
+    }
+
+    void release_snapshot_stages() {
+        clear_read_stage();
+        std::vector<int32_t>().swap(read_stage_.cold_idx);
+        std::vector<uint8_t>().swap(read_stage_.v);
+        std::vector<uint8_t>().swap(read_stage_.ksc);
+        std::vector<uint8_t>().swap(read_stage_.vsc);
+        clear_write_stage();
+        for (auto& d : write_stage_.data) std::vector<uint8_t>().swap(d);
+        stages_allocated_ = false;
+    }
+
+    void discard_snapshot_stages() {
+        release_snapshot_stages();
+    }
+
+    bool flush_write_stage() {
+        if (!write_stage_.active) return !failed();
+        const int qi = write_stage_.qi;
+        if (failed() || qi < 0 || qi >= n_qsa_) {
+            clear_write_stage();
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        Layer& L = layers_[(size_t) qi];
+        int n_blks = 0;
+        for (int p = 0; p < 4; ++p) {
+            const size_t pl = part_len(p);
+            if (pl > 0 && write_stage_.written[(size_t) p] > 0) {
+                const int nb_p = (int) ((write_stage_.written[(size_t) p] + pl - 1) / pl);
+                if (nb_p > n_blks) n_blks = nb_p;
+            }
+        }
+        n_blks = std::min(n_blks, n_logical_blks_);
+        if (n_blks > 0) {
+            const size_t n_chunks = (size_t) ((n_blks + kSnapChunkBlks - 1) / kSnapChunkBlks);
+            parallel_for_io(n_chunks, [&](size_t ci, std::vector<uint8_t>& slab) {
+                const int b0 = (int) (ci * (size_t) kSnapChunkBlks);
+                const int nb = std::min(kSnapChunkBlks, n_blks - b0);
+                const size_t slab_b = (size_t) nb * blk_disk_bytes_;
+                if (slab.size() < slab_b) slab.resize(slab_b);
+                for (int i = 0; i < nb; ++i) {
+                    const int b = b0 + i;
+                    uint8_t* d = slab.data() + (size_t) i * blk_disk_bytes_;
+                    size_t want[4];
+                    for (int p = 0; p < 4; ++p) {
+                        const size_t pl = part_len(p);
+                        const size_t start = (size_t) b * pl;
+                        want[p] = (write_stage_.written[(size_t) p] > start)
+                            ? std::min(pl, write_stage_.written[(size_t) p] - start)
+                            : 0;
+                    }
+                    const bool full = (want[0] == len_k_ && want[1] == len_v_ &&
+                                       want[2] == len_sc_ && want[3] == len_sc_);
+                    const int s = L.blk_to_slot[(size_t) b];
+                    if (full) {
+                        if (blk_disk_bytes_ > raw_blk_bytes_)
+                            std::memset(d + raw_blk_bytes_, 0, blk_disk_bytes_ - raw_blk_bytes_);
+                    } else {
+                        if (s >= 0) {
+                            std::memcpy(d + off_k_, L.kq + (size_t) s * len_k_, len_k_);
+                            std::memcpy(d + off_v_, L.vq + (size_t) s * len_v_, len_v_);
+                            std::memcpy(d + off_ks_, L.ksc + (size_t) s * len_sc_, len_sc_);
+                            std::memcpy(d + off_vs_, L.vsc + (size_t) s * len_sc_, len_sc_);
+                            if (blk_disk_bytes_ > raw_blk_bytes_)
+                                std::memset(d + raw_blk_bytes_, 0, blk_disk_bytes_ - raw_blk_bytes_);
+                        } else if (L.blk_on_disk[(size_t) b]) {
+                            if (!pread_all(d, blk_disk_bytes_, disk_off(qi, b), true)) {
+                                io_failed_.store(true, std::memory_order_relaxed);
+                                return;
+                            }
+                        } else {
+                            std::memset(d, 0, blk_disk_bytes_);
+                        }
+                    }
+                    for (int p = 0; p < 4; ++p) {
+                        if (want[p] == 0) continue;
+                        const size_t pl = part_len(p);
+                        const uint8_t* sp = write_stage_.data[(size_t) p].data() + (size_t) b * pl;
+                        std::memcpy(d + part_off(p), sp, want[p]);
+                        if (s >= 0) std::memcpy(part_ptr(L, p) + (size_t) s * pl, sp, want[p]);
+                    }
+                    if (s >= 0) L.slot_dirty[(size_t) s] = 0;
+                    L.blk_on_disk[(size_t) b] = 1;
+                }
+                if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) {
+                    io_failed_.store(true, std::memory_order_relaxed);
+                }
+            });
+        }
+        clear_write_stage();
+        snap_write_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return !failed();
+    }
+
+    void parallel_for_io(size_t count, const std::function<void(size_t, std::vector<uint8_t>&)>& fn) {
+        if (count == 0) return;
+        if (count == 1 || n_workers_ <= 0) {
+            thread_local std::vector<uint8_t> tbuf;
+            for (size_t i = 0; i < count; ++i) fn(i, tbuf);
+            return;
+        }
+        const int wake = std::min(n_workers_, (int) count - 1);
+        {
+            std::lock_guard<std::mutex> lk_d(done_mu_);
+            workers_done_ = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            cur_runs_ = nullptr;
+            cur_fn_ = &fn;
+            next_job_.store(0, std::memory_order_relaxed);
+            total_jobs_ = count;
+            claimed_workers_ = 0;
+            target_workers_ = wake;
+            ++job_gen_;
+        }
+        if (wake >= n_workers_) io_cv_.notify_all();
+        else for (int i = 0; i < wake; ++i) io_cv_.notify_one();
+        thread_local std::vector<uint8_t> tbuf;
+        for (;;) {
+            const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= count) break;
+            fn(idx, tbuf);
+        }
+        int need = 0;
+        {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            need = claimed_workers_;
+            target_workers_ = need;
+        }
+        if (need > 0) {
+            std::unique_lock<std::mutex> lk(done_mu_);
+            done_cv_.wait(lk, [&] { return workers_done_ >= need; });
+        }
+        cur_fn_ = nullptr;
+    }
     struct IoRun {
         bool is_write;
         int qi;
@@ -961,6 +1287,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(io_mu_);
             cur_runs_ = &runs_buf_;
+            cur_fn_ = nullptr;
             next_job_.store(0, std::memory_order_relaxed);
             total_jobs_ = runs_buf_.size();
             claimed_workers_ = 0;
@@ -996,6 +1323,7 @@ private:
         uint64_t seen_gen = 0;
         for (;;) {
             const std::vector<IoRun>* runs = nullptr;
+            const std::function<void(size_t, std::vector<uint8_t>&)>* fn = nullptr;
             size_t tot = 0;
             {
                 std::unique_lock<std::mutex> lk(io_mu_);
@@ -1004,12 +1332,21 @@ private:
                 seen_gen = job_gen_;
                 ++claimed_workers_;
                 runs = cur_runs_;
+                fn = cur_fn_;
                 tot = total_jobs_;
             }
-            for (;;) {
-                const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= tot) break;
-                exec_run((*runs)[idx], tbuf);
+            if (runs) {
+                for (;;) {
+                    const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= tot) break;
+                    exec_run((*runs)[idx], tbuf);
+                }
+            } else if (fn) {
+                for (;;) {
+                    const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= tot) break;
+                    (*fn)(idx, tbuf);
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(done_mu_);
@@ -1050,17 +1387,24 @@ private:
     bool stop_ = false;
     uint64_t job_gen_ = 0;
     const std::vector<IoRun>* cur_runs_ = nullptr;
+    const std::function<void(size_t, std::vector<uint8_t>&)>* cur_fn_ = nullptr;
     size_t total_jobs_ = 0;
     std::atomic<size_t> next_job_{0};
     int target_workers_ = 0;
     int claimed_workers_ = 0;
     int workers_done_ = 0;
 
+    ReadStage read_stage_;
+    WriteStage write_stage_;
+    bool stages_allocated_ = false;
+
     uint64_t hits_ = 0, misses_ = 0, evicts_ = 0;
     std::atomic<uint64_t> flushes_{0}, read_bytes_{0}, write_bytes_{0};
     double resolve_ms_ = 0.0;
     double pipe_overlap_ms_ = 0.0;
     double warm_restore_ms_ = 0.0;
+    double snap_read_ms_ = 0.0;
+    double snap_write_ms_ = 0.0;
     uint64_t pipe_waves_ = 0;
 };
 

@@ -292,6 +292,144 @@ void test_warm_range() {
     unsetenv("STRATA_METAL_KV_WARM_RESTORE");
     unsetenv("STRATA_METAL_KV_PACKED");
 }
+
+void test_parallel_snapshot_staging() {
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    setenv("STRATA_METAL_KV_PACKED", "1", 1);
+    setenv("STRATA_METAL_KV_WARM_RESTORE", "1", 1);
+    constexpr int layers = 2, max_cells = 16392, cells = 16387, hot = 8192;
+    constexpr size_t kb = 16, vb = 16, sb = 4;
+    const size_t rsz[4] = {kb, vb, sb, sb};
+    MFlashKv kv;
+    std::string err;
+    check(kv.init(layers, max_cells, hot, kb, vb, sb, "", err), "snap stage init");
+
+    std::vector<std::vector<uint8_t>> phys[2][4];
+    std::vector<uint8_t> expected[2][4];
+    for (int l = 0; l < layers; ++l) {
+        for (int p = 0; p < 4; ++p) {
+            phys[l][p].resize(1);
+            phys[l][p][0].assign((size_t) hot * rsz[p], 0);
+            expected[l][p].resize((size_t) cells * rsz[p]);
+            for (size_t i = 0; i < expected[l][p].size(); ++i)
+                expected[l][p][i] = (uint8_t) ((i * 131u + (size_t) l * 37u + (size_t) p * 17u + 3u) & 0xFFu);
+        }
+        kv.bind_layer(l, phys[l][0][0].data(), phys[l][1][0].data(), phys[l][2][0].data(), phys[l][3][0].data());
+    }
+
+    // 1. Multi-chunk streaming 4-part snapshot_write (non-4-aligned cell count)
+    for (int l = 0; l < layers; ++l) {
+        for (int p = 0; p < 4; ++p) {
+            const size_t total = expected[l][p].size();
+            const size_t step = 31337;
+            for (size_t off = 0; off < total; off += step) {
+                const size_t take = std::min(step, total - off);
+                check(kv.snapshot_write(l, p, off, expected[l][p].data() + off, take), "chunked snap write");
+            }
+        }
+    }
+    for (int l = 0; l < layers; ++l) {
+        kv.reset_layer(l, false);
+        kv.warm_range(l, cells);
+    }
+
+    // 2. Chunked snapshot_read across hot+cold blocks for all 4 parts (exercises ReadStage cache)
+    for (int l = 0; l < layers; ++l) {
+        for (int p = 0; p < 4; ++p) {
+            const size_t total = expected[l][p].size();
+            std::vector<uint8_t> got(total, 0xCC);
+            const size_t step = 41999;
+            for (size_t off = 0; off < total; off += step) {
+                const size_t take = std::min(step, total - off);
+                check(kv.snapshot_read(l, p, off, got.data() + off, take), "chunked snap read");
+            }
+            check(got == expected[l][p], "chunked snap roundtrip mismatch");
+        }
+    }
+
+    // 3. Partial-part write (part 0 only, prefix) followed immediately by snapshot_read of all 4 parts
+    {
+        const size_t patch_bytes = 5000 * kb;
+        for (size_t i = 0; i < patch_bytes; ++i) expected[0][0][i] ^= 0x5Au;
+        check(kv.snapshot_write(0, 0, 0, expected[0][0].data(), patch_bytes), "partial part-0 write");
+        for (int p = 0; p < 4; ++p) {
+            std::vector<uint8_t> got(expected[0][p].size(), 0);
+            check(kv.snapshot_read(0, p, 0, got.data(), got.size()), "read after partial write");
+            check(got == expected[0][p], "partial write corrupted untouched part/tail");
+        }
+    }
+
+    // 4. Unaligned mid-part overwrite + unaligned read spanning hot and cold regions
+    {
+        const size_t uoff = 613 * vb + 5;
+        const size_t ulen = 9103;
+        for (size_t i = 0; i < ulen; ++i) expected[1][1][uoff + i] ^= 0xA5u;
+        check(kv.snapshot_write(1, 1, uoff, expected[1][1].data() + uoff, ulen), "unaligned snap write");
+        std::vector<uint8_t> got(ulen + 333, 0);
+        const size_t roff = uoff - 111;
+        check(kv.snapshot_read(1, 1, roff, got.data(), got.size()), "unaligned snap read");
+        check(std::memcmp(got.data(), expected[1][1].data() + roff, got.size()) == 0, "unaligned mismatch");
+    }
+
+    kv.close();
+
+    // Optional realistic 256K 10-layer K4V4 snapshot benchmark (STRATA_KV_SNAP_BENCH=1)
+    if (const char* eb = std::getenv("STRATA_KV_SNAP_BENCH"); eb && std::strcmp(eb, "1") == 0) {
+        for (int packed : {0, 1}) {
+            setenv("STRATA_METAL_KV_PACKED", packed ? "1" : "0", 1);
+            setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+            constexpr int b_layers = 10, b_max = 262144, b_cells = 257516, b_hot = 114688;
+            constexpr size_t b_kb = 256, b_vb = 256, b_sb = 32;
+            const size_t b_rsz[4] = {b_kb, b_vb, b_sb, b_sb};
+            MFlashKv bkv;
+            check(bkv.init(b_layers, b_max, b_hot, b_kb, b_vb, b_sb, "", err), "bench init");
+            // Share one hot pool buffer per layer just to bound test RAM to ~640 MiB
+            std::vector<std::vector<uint8_t>> pool_k(b_layers), pool_v(b_layers), pool_ks(b_layers), pool_vs(b_layers);
+            for (int l = 0; l < b_layers; ++l) {
+                pool_k[l].resize((size_t) b_hot * b_kb);
+                pool_v[l].resize((size_t) b_hot * b_vb);
+                pool_ks[l].resize((size_t) b_hot * b_sb);
+                pool_vs[l].resize((size_t) b_hot * b_sb);
+                bkv.bind_layer(l, pool_k[l].data(), pool_v[l].data(), pool_ks[l].data(), pool_vs[l].data());
+            }
+            std::vector<uint8_t> chunk(16u << 20, 0x3Cu);
+            auto t_wr0 = std::chrono::steady_clock::now();
+            for (int l = 0; l < b_layers; ++l) {
+                for (int p = 0; p < 4; ++p) {
+                    const size_t total = (size_t) b_cells * b_rsz[p];
+                    for (size_t off = 0; off < total; off += chunk.size()) {
+                        const size_t take = std::min(chunk.size(), total - off);
+                        check(bkv.snapshot_write(l, p, off, chunk.data(), take), "bench snap write");
+                    }
+                }
+            }
+            auto t_wr1 = std::chrono::steady_clock::now();
+            for (int l = 0; l < b_layers; ++l) {
+                bkv.reset_layer(l, false);
+                bkv.warm_range(l, b_cells);
+            }
+            auto t_warm1 = std::chrono::steady_clock::now();
+            for (int l = 0; l < b_layers; ++l) {
+                for (int p = 0; p < 4; ++p) {
+                    const size_t total = (size_t) b_cells * b_rsz[p];
+                    for (size_t off = 0; off < total; off += chunk.size()) {
+                        const size_t take = std::min(chunk.size(), total - off);
+                        check(bkv.snapshot_read(l, p, off, chunk.data(), take), "bench snap read");
+                    }
+                }
+            }
+            auto t_rd1 = std::chrono::steady_clock::now();
+            const double wr_ms = std::chrono::duration<double, std::milli>(t_wr1 - t_wr0).count();
+            const double warm_ms = std::chrono::duration<double, std::milli>(t_warm1 - t_wr1).count();
+            const double rd_ms = std::chrono::duration<double, std::milli>(t_rd1 - t_warm1).count();
+            std::printf("SNAP_BENCH 257K x 10 layers (packed=%d, blk=%llu): write=%.1f ms  warm=%.1f ms  read=%.1f ms  total=%.1f ms\n",
+                        packed, (unsigned long long) bkv.stats().disk_block, wr_ms, warm_ms, rd_ms, wr_ms + warm_ms + rd_ms);
+            bkv.close();
+        }
+    }
+    unsetenv("STRATA_METAL_KV_WARM_RESTORE");
+    unsetenv("STRATA_METAL_KV_PACKED");
+}
 }  // namespace
 
 int main() {
@@ -344,5 +482,6 @@ int main() {
     convert_snapshot(true);
     test_pin_epoch();
     test_warm_range();
+    test_parallel_snapshot_staging();
     std::puts("MFlashKV host parity PASS");
 }
