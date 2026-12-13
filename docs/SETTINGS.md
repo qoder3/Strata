@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (483)
+## Switches you can turn on (498)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -293,18 +293,33 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md), [README_MAC-Metal.md](hy4-flash/README_MAC-Metal.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_DF2_STATS` | on / off | Mac | - |
 | `STRATA_METAL_EXP_CACHE_GB` | number | Mac | - |
+| `STRATA_METAL_GDN_CKPT_F16` | on / off | Mac | [README.md](../README.md) |
 | `STRATA_METAL_GYRO_TILES` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_IDX_FP16` | number | Mac | [README.md](../README.md) |
 | `STRATA_METAL_KEEP_FREE_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_KEEP_HOST_WEIGHTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_KPROF` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_KV_K4` | number | Mac | [README.md](../README.md) |
+| `STRATA_METAL_KV_PACKED` | on / off | Mac | - |
+| `STRATA_METAL_KV_SSD` | on / off | Mac | [README.md](../README.md) |
+| `STRATA_METAL_KV_SSD_CACHE` | on / off | Mac | - |
+| `STRATA_METAL_KV_SSD_STATS` | on / off | Mac | - |
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_LOOP_ADAPTIVE` | on / off | Mac | [README.md](../README.md) |
+| `STRATA_METAL_LOOP_PREFILL_T1` | on / off | Mac | - |
+| `STRATA_METAL_LOOP_PREFILL_TAIL` | number | Mac | [README.md](../README.md) |
+| `STRATA_METAL_LOOP_SHARE_QIDS` | on / off | Mac | [README.md](../README.md) |
+| `STRATA_METAL_LOOP_SHARE_QSA` | number | Mac | [README.md](../README.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_QSA_PREFILL_TOPK2` | on / off | Mac | - |
 | `STRATA_METAL_SEG_FILL` | text | Mac | - |
 | `STRATA_METAL_STREAM` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_STREAM_STATS` | number | Mac | - |
 | `STRATA_METAL_TRACE` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_WIRE_ARENA` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [README.md](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
@@ -500,7 +515,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (214)
+## Switches that go back to earlier behaviour (215)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -701,6 +716,7 @@ version made it the default.
 | `STRATA_SPLIT_FEWER_PCT` | number | NVIDIA and AMD | v0.2.21 | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_SPLIT_LEND_RESERVE` | on / off | NVIDIA and AMD | v0.2.22 | [DETAILS.md](DETAILS.md) |
 | `STRATA_SPLIT_OWN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-02-community-2x5060ti/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-7900-gre/README.md) |
+| `STRATA_SSD_NO_STREAM_READ` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_SWITCH_POINT` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_SYCL_BF16_DET` | number | Intel Arc | v0.2.16 | - |
 | `STRATA_SYCL_BMG_ROUTED_EXPERTS` | on / off | Intel Arc | v0.2.20 | [INTEL.md](INTEL.md) |

@@ -51,7 +51,7 @@ LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|df2_enabled)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
 FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
@@ -243,6 +243,23 @@ def _analyze(lines, i, name, fn, col):
     fn0 = fn.strip().rstrip("(").strip()
     short = fn0.split("::")[-1]
     first = lines[i][col:]
+    if short == "df2_enabled":
+        return "flag", "off", "only 1 enables it"
+    # These Metal options are parsed after the initial getenv or in a second
+    # translation unit. A null check alone looks like a boolean switch.
+    if name.startswith("STRATA_METAL_"):
+        option = name[len("STRATA_METAL_"):]
+        if option in {"KV_POLICY", "KV_READ_GAP", "KV_SSD_DIR", "CVEC_TAP", "DUMP_PROFILE",
+                      "EXPERT_MASK", "REAP_DUMP", "THINK_CVEC", "THINK_CVEC_LAYERS",
+                      "PROMPT_GEMM_TILE", "PROMPT_GU_TILE", "PROMPT_DN_TILE"}:
+            return "string", None, None
+        if option == "LOOP_PREFILL_TAIL":
+            return "int", None, "0"
+        if option in {"KV_PACKED", "KV_ADVISE", "KV_SSD", "KV_SSD_CACHE", "KV_SSD_STATS",
+                      "QSA_PREFILL_TOPK2", "MOLT_R", "LOOP_SHARE_QIDS", "LOOP_ADAPTIVE"}:
+            return "flag", "off", None
+        if option in {"DENSE_TILES", "HC_FAST", "PROMPT_OVERLAP", "LOOP_MM", "SPLIT_MOE"}:
+            return "flag", "on", None
     # arguments of a helper that takes a default: env_int("X", 5)
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":

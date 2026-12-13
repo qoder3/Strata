@@ -71,6 +71,21 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_KVA", self.engine)
         self.assertGreater(len(self.engine), 900)
 
+    def test_metal_dflash2_and_packed_kv_switches(self):
+        entries = {entry["name"]: entry for entry in _register()}
+        reads, _ = sr.scan_engine()
+        for suffix in ("DF2_COST", "DF2_STATS", "KV_PACKED", "KV_READ_GAP", "KV_ADVISE", "KV_POLICY",
+                       "MOLT_R", "QSA_PREFILL_TOPK2", "DENSE_TILES", "HC_FAST"):
+            name = "STRATA_METAL_" + suffix
+            self.assertIn(name, self.engine)
+            self.assertIn("metal", entries[name]["backends"])
+            if suffix in ("KV_POLICY", "KV_READ_GAP"):
+                expected = ("string", None)
+            else:
+                expected = ("flag", "on" if suffix in ("DENSE_TILES", "HC_FAST") else "off")
+            self.assertEqual(sr._merge_parse(reads[name])[:2], expected, name)
+            self.assertEqual((entries[name]["parse"], entries[name]["default_state"]), expected, name)
+
 
 class LaunchSettings(unittest.TestCase):
     """The hand-kept launch_settings of a model family (Ling-3.2-Air): every flag and Python-side variable the family adds is in the register, and each is still defined where it says."""

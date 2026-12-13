@@ -6017,6 +6017,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_MODE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/dflash2.inc",
+     "line": 573,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "52d79c25e3",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "52d79c25e3",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Choose the DFlash2 attention mode. The unset mode follows the model geometry.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_ATTN_TC",
    "backends": [
     "cuda-hip"
@@ -38465,6 +38498,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AHEAD_EARLY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 181,
+     "backend": "metal",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6c387033f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "f6c387033f",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Experiment with early scheduling in the expert stream.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ALLOC_LOG",
    "backends": [
     "metal"
@@ -38793,6 +38859,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_CORE_WEIGHT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 183,
+     "backend": "metal",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6c387033f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "f6c387033f",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Override the weight used for core experts in the streaming cache.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CTAB",
    "backends": [
     "metal"
@@ -38822,6 +38921,144 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_CVEC_TAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1699,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "594a471dbf",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "594a471dbf",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Output path for control-vector activation statistics.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_TILES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1755,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1755,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7fe859b3ad",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7fe859b3ad",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Enable tiled dense projections where supported. Set to 0 to compare with the earlier path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_COST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17106,
+     "backend": "metal",
+     "fn": "df2_enabled"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7008756317",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7008756317",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Set to 1 for cost-based DFlash2 window selection. Calibration takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_STATS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17107,
+     "backend": "metal",
+     "fn": "df2_enabled"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7008756317",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7008756317",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 for per-window DFlash2 statistics on Metal.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38883,6 +39120,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DUMP_PROFILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 5282,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6c387033f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "f6c387033f",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Path for recording the expert profile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_EMULATE_PRE26",
    "backends": [
     "metal"
@@ -38912,6 +39182,39 @@
    "status": "research",
    "owner": "q4-metal",
    "note": "Test hook: 1 makes every Metal library that includes <MetalPerformancePrimitives/...> fail to compile, as on a Mac below macOS 26 (engine/metal/src/mtl_rt.mm compile_try); with Control's pre-26 settings (STRATA_METAL_PROMPT=window, STRATA_METAL_PROMPT_GEMM=0, COOP_K4=0) the engine must still run (test_mac_pre26_metal_env).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_EXPERT_MASK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1636,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "907bfe9b74",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "907bfe9b74",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Apply an experimental expert selection mask.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39070,6 +39373,80 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_CHUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4415,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Test the chunked GDN prompt path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_CKPT_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_state.cpp",
+     "line": 125,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3570,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:121"
+   ],
+   "first_commit": "aece6fefc0",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "aece6fefc0",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 for half-precision GDN checkpoints with a fallback for out-of-range state.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_FUSE",
    "backends": [
     "metal"
@@ -39132,6 +39509,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_SCANF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4707,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "The default depends on the device and the GDN scan override.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39288,6 +39698,57 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HC_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1863,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1863,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3967,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 3967,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7fe859b3ad",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7fe859b3ad",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Use faster Q8 projections on supported multi-token windows. Set to 0 for the reference path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_HY4_FLASH_KERNELS",
    "backends": [
     "metal"
@@ -39317,6 +39778,47 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_IDX_FP16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14558,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1327,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:110"
+   ],
+   "first_commit": "507851368a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "507851368a",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Use half precision in the Metal indexer.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39578,6 +40080,385 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_ADVISE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 110,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7f9e2bf69d",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7f9e2bf69d",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Set to 1 to test read-ahead hints with the operating system cache enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_HOT_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1415,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507851368a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "507851368a",
+   "last_date": "2026-12-07",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Number of hot KV positions in units of 1024. Defaults to 32 when the SSD tier is active.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_K4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14554,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1323,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:110"
+   ],
+   "first_commit": "a3bb36a983",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "ddcb2d4f56",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Enable 4-bit keys and values with per-group scales on Metal.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_PACKED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 107,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7f9e2bf69d",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7f9e2bf69d",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 to remove padding in the temporary file when STRATA_METAL_KV_SSD_CACHE is enabled. Snapshot layout stays unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_POLICY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 50,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8b9edccda1",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "8b9edccda1",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Select the MFlashKV eviction policy. The default is clock. The reuse policy is experimental.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_READ_GAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 59,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "7f9e2bf69d",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "7f9e2bf69d",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Merge nearby MFlashKV reads. Accepts 0 through 8 blocks or auto. The default is 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_SSD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1413,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:112"
+   ],
+   "first_commit": "507851368a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "507851368a",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Enable MFlashKV tiering on supported Metal sessions.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_SSD_CACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 103,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "efccdc16f8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "efccdc16f8",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Allow the operating system to cache the private MFlashKV file.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_SSD_DIR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 92,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507851368a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "507851368a",
+   "last_date": "2026-12-07",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Directory for temporary MFlashKV storage. The cache unlinks its file after creation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_SSD_STATS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 5275,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507851368a",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "507851368a",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Print cumulative MFlashKV counters for hits, misses, file traffic and resolution time.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_V4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14556,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1325,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dfef2dc290",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "ddcb2d4f56",
+   "last_date": "2026-12-07",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Use 4-bit values with 8-bit keys. Enabled for 200000 or more cells unless K4 or an explicit override applies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LAZY_FOLD",
    "backends": [
     "metal"
@@ -39693,6 +40574,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LFU_SCAN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 182,
+     "backend": "metal",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6c387033f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "f6c387033f",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Tune the frequency-based scan for the streaming expert cache.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LOGPOS",
    "backends": [
     "metal"
@@ -39722,6 +40636,248 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_ADAPTIVE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14578,
+     "backend": "metal",
+     "fn": "loop_env"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1371,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:116"
+   ],
+   "first_commit": "594a471dbf",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "cf8b14c27e",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Use the adaptive loop schedule to reduce depth after reasoning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_MM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 816,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 908,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Use matrix multiplication for eligible Looped projections. Set to 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_PREFILL_T1",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14576,
+     "backend": "metal",
+     "fn": "loop_env"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1375,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "efccdc16f8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "cf8b14c27e",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Prefill with one pass and clone the eligible state for later passes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_PREFILL_TAIL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14574,
+     "backend": "metal",
+     "fn": "loop_env"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1377,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:117"
+   ],
+   "first_commit": "efccdc16f8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "cf8b14c27e",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Number of trailing prompt tokens kept at full depth. A positive value enables one-pass prefill before the tail.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_SHARE_QIDS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14577,
+     "backend": "metal",
+     "fn": "loop_env"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1365,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:111"
+   ],
+   "first_commit": "ac32b34269",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "cf8b14c27e",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Reuse the first pass selection with STRATA_METAL_LOOP_SHARE_QSA=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_SHARE_QSA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14566,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1361,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "README.md:111"
+   ],
+   "first_commit": "ac32b34269",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "ac32b34269",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Select cross-pass QSA sharing. Mode 1 shares the first pass and mode 2 shares the second pass with the third.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39794,6 +40950,78 @@
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_SPEC_MISS_CAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1621,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ac32b34269",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "ac32b34269",
+   "last_date": "2026-12-08",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Limit extra expert misses on speculative rows. A nonnegative cap may change results.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOLT_R",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14579,
+     "backend": "metal",
+     "fn": "loop_env"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1346,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "cf8b14c27e",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "cf8b14c27e",
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Enable sparse attention with the compatible v4 Looped adapter. This changes the computation.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40387,6 +41615,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_DN_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4888,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Override the down-projection tile for prompt experiments.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_EXPERTS",
    "backends": [
     "metal"
@@ -40509,6 +41770,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_GEMM_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4577,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Override the prompt matrix multiplication tile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_GU_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4880,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Override the gate and up projection tile for prompt experiments.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_HOSTPIPE",
    "backends": [
     "metal"
@@ -40538,6 +41865,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_KPROF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 5031,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Collect prompt kernel profiling data.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40581,6 +41941,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_OVERLAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4872,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Allow overlap in the streaming prompt path. Set to 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROMPT_QSA",
    "backends": [
     "metal"
@@ -40614,6 +42007,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PROMPT_RAGGED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 4436,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b55505b15e",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "b55505b15e",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Choose the number of ragged subtiles for supported expert formats.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PROMPT_STANDALONE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/stream.cpp",
+     "line": 1024,
+     "backend": "metal",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6931f96a10",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "6931f96a10",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Use separate storage for prompt allocations in the streaming arena.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_PREFILL_TOPK2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1341,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8b9edccda1",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "8b9edccda1",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Set to 1 for the parallel QSA selector during prompt processing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_READ_SPLIT",
    "backends": [
     "metal"
@@ -40643,6 +42135,39 @@
    "status": "default",
    "owner": "metal/engine",
    "note": "[auto] tunable with a built-in default 1 (metal/src/engine/stream.cpp:152)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_REAP_DUMP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1664,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "907bfe9b74",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "907bfe9b74",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Write routing statistics for expert analysis.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -40949,6 +42474,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SPLIT_MOE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1611,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6931f96a10",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "6931f96a10",
+   "last_date": "2026-12-05",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Overlap resident and shared expert work with storage reads on supported paths.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STEPPROF",
    "backends": [
     "metal"
@@ -41187,6 +42745,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STREAM_STATS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 5284,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f6c387033f",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "f6c387033f",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Print streaming expert counters.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STUBS",
    "backends": [
     "metal"
@@ -41216,6 +42807,204 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TAIL_KEEP_MIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1617,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6931f96a10",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "ac32b34269",
+   "last_date": "2026-12-08",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Minimum retained routing weight required by experimental expert skipping.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TAIL_SKIP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1613,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6931f96a10",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "6931f96a10",
+   "last_date": "2026-12-05",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Skip missed experts below this weight threshold. A positive threshold can change results.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TAIL_SKIP_MIN_ROW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1619,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ac32b34269",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "ac32b34269",
+   "last_date": "2026-12-08",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Protect earlier rows from experimental expert skipping.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_THINK_CVEC",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1670,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "594a471dbf",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "594a471dbf",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Load a secondary control vector for reasoning.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_THINK_CVEC_LAYERS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1681,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "594a471dbf",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "594a471dbf",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Choose layers for the secondary reasoning control vector.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_THINK_CVEC_SCALE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1677,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "594a471dbf",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "594a471dbf",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Set the scale of the secondary reasoning control vector.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66148,6 +67937,39 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] tunable with a built-in default 100.0 (src/program/generate.cpp:5362)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SSD_NO_STREAM_READ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20362,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "3e556f89e4",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "3e556f89e4",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "engine/session",
+   "note": "Use a nonzero value to disable streaming reads of saved sessions.",
    "retire_after": "",
    "retired_in": ""
   },
