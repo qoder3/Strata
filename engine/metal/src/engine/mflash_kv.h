@@ -80,6 +80,8 @@ public:
                 pipe_rows_ = (int) v;
             }
         }
+        const char* warm = std::getenv("STRATA_METAL_KV_WARM_RESTORE");
+        warm_restore_ = !(warm && std::strcmp(warm, "0") == 0);
         io_failed_ = false;
         read_runs_ = advised_bytes_ = 0;
         hits_ = misses_ = evicts_ = 0;
@@ -87,6 +89,7 @@ public:
         resolve_ms_ = 0;
         pipe_overlap_ms_ = 0;
         pipe_waves_ = 0;
+        warm_restore_ms_ = 0;
         n_qsa_ = n_qsa;
         max_cells_ = max_cells;
         n_logical_blks_ = (int) ((max_cells + kBlk - 1) / kBlk);
@@ -240,6 +243,49 @@ public:
 
     void reset_all(bool clear_disk_flags = true) {
         for (int qi = 0; qi < n_qsa_; ++qi) reset_layer(qi, clear_disk_flags);
+    }
+
+    // Sequentially warm the hot RAM pool right after a conversation snapshot restore (`reset_layer(qi, false)`):
+    // loads sink blocks [0..kSinkBlks) + the most recent (n_hot_blks_ - kSinkBlks) blocks in contiguous 64-block
+    // runs across 6 I/O threads straight from hot OS page cache, avoiding multi-second cold-start resolve thrashing
+    // on long-context conversation switches. 100% bit-exact; opt-out via STRATA_METAL_KV_WARM_RESTORE=0.
+    void warm_range(int qi, int64_t upto) {
+        if (!warm_restore_ || failed() || upto <= 0 || qi < 0 || qi >= n_qsa_) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        Layer& L = layers_[(size_t) qi];
+        const int n_blks = std::min(n_logical_blks_, (int) ((upto + kBlk - 1) / kBlk));
+        if (n_blks <= 0) return;
+        read_jobs_buf_.clear();
+        zero_slots_buf_.clear();
+        auto map_span = [&](int b0, int count, int s0) {
+            for (int i = 0; i < count; ++i) {
+                const int b = b0 + i;
+                const int s = s0 + i;
+                L.blk_to_slot[(size_t) b] = s;
+                L.slot_to_blk[(size_t) s] = b;
+                L.slot_dirty[(size_t) s] = 0;
+                L.slot_ref[(size_t) s] = 1;
+                L.slot_epoch[(size_t) s] = L.epoch;
+                if (L.blk_on_disk[(size_t) b]) read_jobs_buf_.push_back({false, qi, b, s});
+                else zero_slots_buf_.push_back(s);
+            }
+        };
+        if (n_blks <= n_hot_blks_) {
+            map_span(0, n_blks, 0);
+            L.used_slots = n_blks;
+            L.evicted_any = false;
+        } else {
+            const int sinks = std::min(kSinkBlks, n_hot_blks_);
+            const int tail_n = n_hot_blks_ - sinks;
+            map_span(0, sinks, 0);
+            if (tail_n > 0) map_span(n_blks - tail_n, tail_n, sinks);
+            L.used_slots = n_hot_blks_;
+            L.evicted_any = true;
+        }
+        L.clock_hand = 0;
+        for (int s : zero_slots_buf_) zero_slot(L, s);
+        if (!read_jobs_buf_.empty()) run_jobs(read_jobs_buf_, true);
+        warm_restore_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     // Prepare physical hot-pool cells for `qsa_prep` writing `[pos0, pos0 + Tn)` on layer `qi`.
@@ -653,10 +699,10 @@ public:
                      (unsigned long long) evicts_, (unsigned long long) flushes_,
                      (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
                      resolve_ms_);
-        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0)
-            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms failed=%d\n",
+        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0 || warm_restore_ms_ > 0.0)
+            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms warm_restore=%.1f ms failed=%d\n",
                          read_gap_, blk_disk_bytes_, (unsigned long long) read_runs_, (unsigned long long) misses_,
-                         (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_, pipe_overlap_ms_, (int) failed());
+                         (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_, pipe_overlap_ms_, warm_restore_ms_, (int) failed());
     }
 
 private:
@@ -977,6 +1023,7 @@ private:
     std::atomic<bool> io_failed_{false};
     int read_gap_ = kMaxReadGap;
     int pipe_rows_ = 0;
+    bool warm_restore_ = true;
     bool advise_ = false;
     uint64_t read_runs_ = 0, advised_bytes_ = 0;
     bool reuse_ = false;
@@ -1013,6 +1060,7 @@ private:
     std::atomic<uint64_t> flushes_{0}, read_bytes_{0}, write_bytes_{0};
     double resolve_ms_ = 0.0;
     double pipe_overlap_ms_ = 0.0;
+    double warm_restore_ms_ = 0.0;
     uint64_t pipe_waves_ = 0;
 };
 

@@ -264,7 +264,7 @@ struct QsaState {
     int kv_ssd_layer = -1;
     bool (*kv_ssd_read)(void* ctx, int layer, int part, size_t offset, void* dst, size_t n) = nullptr;
     bool (*kv_ssd_write)(void* ctx, int layer, int part, size_t offset, const void* src, size_t n) = nullptr;
-    void (*kv_ssd_reset)(void* ctx, int layer) = nullptr;
+    void (*kv_ssd_reset)(void* ctx, int layer, int64_t upto) = nullptr;
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64

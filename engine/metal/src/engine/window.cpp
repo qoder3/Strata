@@ -3659,8 +3659,10 @@ static bool mflash_kv_read_cb(void* ctx, int layer, int part, size_t offset, voi
 static bool mflash_kv_write_cb(void* ctx, int layer, int part, size_t offset, const void* src, size_t n) {
     return static_cast<MFlashKv*>(ctx)->snapshot_write(layer, part, offset, src, n);
 }
-static void mflash_kv_reset_cb(void* ctx, int layer) {
-    static_cast<MFlashKv*>(ctx)->reset_layer(layer, false);
+static void mflash_kv_reset_cb(void* ctx, int layer, int64_t upto) {
+    auto* kv = static_cast<MFlashKv*>(ctx);
+    kv->reset_layer(layer, false);
+    kv->warm_range(layer, upto);
 }
 
 static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,

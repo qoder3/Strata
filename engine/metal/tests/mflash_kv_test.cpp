@@ -215,6 +215,83 @@ void test_pin_epoch() {
     unsetenv("STRATA_METAL_KV_PIPE");
     unsetenv("STRATA_METAL_KV_PACKED");
 }
+
+// Verify warm_range() sequentially warms sinks + active tail right after conversation restore.
+void test_warm_range() {
+    constexpr int cells = 16384, hot = 8192, chunk = 512;
+    std::string err;
+    setenv("STRATA_METAL_KV_POLICY", "clock", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    setenv("STRATA_METAL_KV_PACKED", "1", 1);
+    unsetenv("STRATA_METAL_KV_WARM_RESTORE");
+
+    MFlashKv kv;
+    check(kv.init(1, cells, hot, 4, 4, 4, "", err), "warm init");
+    std::vector<int32_t> physical[4], logical[4];
+    for (int i = 0; i < 4; ++i) {
+        physical[i].resize(hot);
+        logical[i].resize(cells);
+        for (int c = 0; c < cells; ++c) logical[i][c] = i * cells + c + 31;
+    }
+    kv.bind_layer(0, physical[0].data(), physical[1].data(), physical[2].data(), physical[3].data());
+    for (int i = 0; i < 4; ++i)
+        check(kv.snapshot_write(0, i, 0, logical[i].data(), cells * 4), "warm snap write");
+
+    // Case 1: below hot capacity (upto = 4096) -> 100% resident in RAM, 0 cold misses!
+    kv.reset_layer(0, false);
+    kv.warm_range(0, 4096);
+    {
+        auto b = kv.stats();
+        std::vector<int32_t> ids = {0, 100, 511, 512, 2048, 4095};
+        const auto orig = ids;
+        kv.resolve_qids(0, 1, 4095, ids.data(), (int) ids.size(), false, true);
+        auto a = kv.stats();
+        check(a.misses == b.misses && a.read_bytes == b.read_bytes, "warm below cap should have 0 misses");
+        for (size_t j = 0; j < ids.size(); ++j)
+            for (int i = 0; i < 4; ++i) check(physical[i][ids[j]] == logical[i][orig[j]], "warm below cap mismatch");
+    }
+
+    // Case 2: above hot capacity (upto = 16384, hot = 8192) -> sinks [0..512) + tail [8704..16384) have 0 misses!
+    kv.reset_layer(0, false);
+    kv.warm_range(0, cells);
+    {
+        auto b = kv.stats();
+        std::vector<int32_t> ids = {0, 255, 511, 8704, 12000, cells - 1};
+        const auto orig = ids;
+        kv.resolve_qids(0, 1, cells - 1, ids.data(), (int) ids.size(), false, true);
+        auto a = kv.stats();
+        check(a.misses == b.misses && a.read_bytes == b.read_bytes, "warm sinks+tail should have 0 misses");
+        for (size_t j = 0; j < ids.size(); ++j)
+            for (int i = 0; i < 4; ++i) check(physical[i][ids[j]] == logical[i][orig[j]], "warm sinks+tail mismatch");
+        // Cold middle [512..8704) faults cleanly from disk with bit-exact data
+        std::vector<int32_t> mid = {512, 1025, 4096, 8700};
+        const auto morig = mid;
+        kv.resolve_qids(0, 1, cells - 1, mid.data(), (int) mid.size(), false, true);
+        auto a2 = kv.stats();
+        check(a2.misses > a.misses, "cold middle should fault from SSD");
+        for (size_t j = 0; j < mid.size(); ++j)
+            for (int i = 0; i < 4; ++i) check(physical[i][mid[j]] == logical[i][morig[j]], "cold middle mismatch");
+    }
+    kv.close();
+
+    // Case 3: opt-out STRATA_METAL_KV_WARM_RESTORE=0 leaves pool cold
+    setenv("STRATA_METAL_KV_WARM_RESTORE", "0", 1);
+    check(kv.init(1, cells, hot, 4, 4, 4, "", err), "warm off init");
+    kv.bind_layer(0, physical[0].data(), physical[1].data(), physical[2].data(), physical[3].data());
+    for (int i = 0; i < 4; ++i)
+        check(kv.snapshot_write(0, i, 0, logical[i].data(), cells * 4), "warm off snap write");
+    kv.reset_layer(0, false);
+    kv.warm_range(0, cells);
+    {
+        auto b = kv.stats();
+        std::vector<int32_t> ids = {0, cells - 1};
+        kv.resolve_qids(0, 1, cells - 1, ids.data(), (int) ids.size(), false, true);
+        check(kv.stats().misses == b.misses + 2, "warm off must stay cold");
+    }
+    kv.close();
+    unsetenv("STRATA_METAL_KV_WARM_RESTORE");
+    unsetenv("STRATA_METAL_KV_PACKED");
+}
 }  // namespace
 
 int main() {
@@ -266,5 +343,6 @@ int main() {
     convert_snapshot(false);
     convert_snapshot(true);
     test_pin_epoch();
+    test_warm_range();
     std::puts("MFlashKV host parity PASS");
 }
