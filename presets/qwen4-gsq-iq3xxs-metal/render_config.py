@@ -89,6 +89,8 @@ def main() -> int:
     ap.add_argument("--uncensored", action="store_true", help="Enable optional runtime control vector (cvec-nht.gguf, weights untouched)")
     ap.add_argument("--no-cvec", action="store_true", help="Explicitly disable control vector (default)")
     ap.add_argument("--loop-cd-omega", type=float, default=0.0, help="Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15)")
+    ap.add_argument("--loop-turbo", action="store_true", help="Opt-in Phase 2 Looped v4 turbo profile (1C) on t2/t3: SHARE_GDN=1, RLD, ACE-LoopPassOnly, and dyn-T2 on t3")
+    ap.add_argument("--ace-table", default="", help="Optional ACE importance table .bin (auto-detected under <data-dir>/ace_importance_v1.bin when --loop-turbo is set)")
     ap.add_argument("--gdn-ckpt-f16", action="store_true", help="Opt-in FP16 GDN checkpoint packing (-47.8% checkpoint RAM/SSD)")
     ap.add_argument("--no-vision", action="store_true", help="Disable elastic CPU Vision sidecar")
     ap.add_argument("--host", default="127.0.0.1")
@@ -122,9 +124,16 @@ def main() -> int:
     profile = Path(args.profile).resolve() if args.profile else data / "expert-profile-en-code-ru.bin"
     cvec = Path(args.cvec).resolve() if args.cvec else data / "qwen4-35b-a3b-cvec-nht.gguf"
     mmproj = Path(args.mmproj).resolve() if args.mmproj else data / "mmproj-F16.gguf"
+    ace_table = Path(args.ace_table).resolve() if args.ace_table else data / "ace_importance_v1.bin"
     if args.molt_r and args.mode == "t1":
         ap.error("--molt-r requires --mode t2 or t3")
-    spill_dir = data / ("spill-molt-r" if args.molt_r else "spill")
+    use_loop_turbo = args.loop_turbo and args.mode != "t1"
+    spill_name = "spill"
+    if args.molt_r:
+        spill_name += "-molt-r"
+    if use_loop_turbo:
+        spill_name += "-gdn30"
+    spill_dir = data / spill_name
     log_name = {"t1": "gsq-iq3xxs-t1.log", "t2": "gsq-iq3xxs-looped-t2.log", "t3": "gsq-iq3xxs-looped-t3.log"}[args.mode]
     if args.molt_r:
         log_name = log_name.replace(".log", "-molt-r.log")
@@ -248,6 +257,18 @@ def main() -> int:
         env["STRATA_METAL_LOOP_PREFILL_TAIL"] = str(args.prefill_tail)
     if args.gdn_ckpt_f16:
         env["STRATA_METAL_GDN_CKPT_F16"] = "1"
+    if use_loop_turbo:
+        env["STRATA_METAL_LOOP_SHARE_GDN"] = "1"
+        env["STRATA_METAL_LOOP_RLD_MODE"] = "1"
+        env["STRATA_METAL_LOOP_RLD"] = "0.25"
+        if ace_table.is_file() or bool(args.ace_table):
+            env["STRATA_METAL_ACE_TABLE"] = str(ace_table)
+        env["STRATA_METAL_LOOP_ACE_TAU"] = "0.075"
+        env["STRATA_METAL_LOOP_ACE_MIN_PASS"] = "1"
+        env["STRATA_METAL_LOOP_ACE_MIN_K"] = "4"
+        if loop_passes >= 3:
+            env["STRATA_METAL_LOOP_DYN_T2"] = "-0.16"
+            env["STRATA_METAL_LOOP_DYN_T2_PROBE"] = "8"
     if mask_path is not None:
         env["STRATA_METAL_EXPERT_MASK"] = str(mask_path)
 
@@ -305,6 +326,7 @@ def main() -> int:
         f"dflash2={'on' if use_dflash2 else 'off'}, cvec={'on' if use_cvec else 'off'}, "
         f"adaptive={'on' if (loop_passes > 1 and not args.no_adaptive) else 'off'}, "
         f"share_qsa={'on' if use_share_qsa else 'off'}, "
+        f"loop_turbo={'on' if use_loop_turbo else 'off'}, "
         f"tail={args.prefill_tail if loop_passes > 1 else 0}, "
         f"mask={mask_path.name if mask_path else 'none'}, vision={'on' if use_vision else 'off'})"
     )

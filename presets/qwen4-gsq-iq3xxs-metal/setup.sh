@@ -41,6 +41,7 @@ UNCENSORED=0
 NO_DFLASH2=0
 NO_VISION=0
 LOOP_CD_OMEGA="0.0"
+LOOP_TURBO=0
 GDN_CKPT_F16=0
 REAP_MASK="none"
 SKIP_BUILD=0
@@ -78,6 +79,7 @@ Options:
   --kv-hot-k <K>           MFlashKV hot RAM pool in thousands of cells (default: auto 112K on 512K shared-QSA t2/t3, 64K otherwise)
   --prefill-tail <N>       Tail-Looped T=1 background prefill + full T on last N tokens (default: 2048; 0=off)
   --loop-cd-omega <W>      Optional LoopCD-Hidden weight inside <think> for t2/t3 (e.g. 0.15; default: 0.0)
+  --loop-turbo             Opt-in Phase 2 Looped v4 turbo profile (1C) on t2/t3 (builds ACE table, SHARE_GDN=1, RLD, ACE, dyn-T2)
   --gdn-ckpt-f16           Opt-in FP16 GDN checkpoint compression (-47.8% checkpoint RAM/SSD, 2x faster spill)
   --no-idx-fp16            Keep QSA pooled indexer keys in FP32 instead of FP16
   --no-adaptive            Disable Phase-Adaptive Depth (T=3/T=2 inside <think> -> T=1 after </think>)
@@ -116,6 +118,7 @@ while [[ $# -gt 0 ]]; do
     --kv-hot-k)         KV_HOT_K="$2"; shift 2 ;;
     --prefill-tail)     PREFILL_TAIL="$2"; shift 2 ;;
     --loop-cd-omega)    LOOP_CD_OMEGA="$2"; shift 2 ;;
+    --loop-turbo)       LOOP_TURBO=1; shift ;;
     --gdn-ckpt-f16)     GDN_CKPT_F16=1; shift ;;
     --no-idx-fp16)      NO_IDX_FP16=1; shift ;;
     --no-adaptive)      NO_ADAPTIVE=1; shift ;;
@@ -270,6 +273,7 @@ fi
 
 # 4. Prepare data directory & link/download model weights
 run_cmd mkdir -p "$DATA_DIR/logs" "$DATA_DIR/spill" "$DATA_DIR/configs" "$DATA_DIR/vocabs" "$DATA_DIR/reap"
+[[ "$LOOP_TURBO" -eq 1 ]] && run_cmd mkdir -p "$DATA_DIR/spill-gdn30"
 
 SHARD1="$DATA_DIR/$SHARD1_NAME"
 PLE_FILE="$DATA_DIR/Qwen4-35B-A3B-PLE-Q4.gguf"
@@ -282,6 +286,7 @@ STRX_FILE="$DATA_DIR/trunk40.gguf.experts"
 PACK_DIR="$DATA_DIR/pack"
 PROFILE_FILE="$DATA_DIR/expert-profile-en-code-ru.bin"
 DRAFT_VOCAB="$DATA_DIR/vocabs/draft_vocab_en_code_ru_85k.bin"
+ACE_TABLE="$DATA_DIR/ace_importance_v1.bin"
 
 link_optional() {
   local src="$1" dest="$2" label="$3"
@@ -357,6 +362,12 @@ run_cmd cp "$SCRIPT_DIR/expert-profile-en-code-ru.bin" "$PROFILE_FILE"
 run_cmd cp "$SCRIPT_DIR/mask_reap_10.strm"  "$DATA_DIR/reap/mask_reap_10.strm"
 run_cmd cp "$SCRIPT_DIR/mask_reap_165.strm" "$DATA_DIR/reap/mask_reap_165.strm"
 
+if [[ "$LOOP_TURBO" -eq 1 && ! -f "$ACE_TABLE" && ( "$DRY_RUN" -eq 1 || -f "$TRUNK_FILE" ) ]]; then
+  log "Building offline ACE per-expert importance table -> $ACE_TABLE"
+  run_cmd "$VENV_PY" "$REPO_ROOT/scripts/build_ace_table.py" \
+    --gguf "$TRUNK_FILE" --profile "$PROFILE_FILE" --out "$ACE_TABLE"
+fi
+
 # 7. Render portable configs for T=1, Looped T=2, and Looped T=3 Phase-Adaptive
 for mode in t1 t2 t3; do
   OUT_CFG="$DATA_DIR/configs/config-${mode}.json"
@@ -382,6 +393,7 @@ for mode in t1 t2 t3; do
   [[ "$NO_SHARE_QSA" -eq 1 ]] && R_ARGS+=(--no-share-qsa)
   [[ "$UNCENSORED" -eq 1 ]]   && R_ARGS+=(--uncensored)
   [[ "$GDN_CKPT_F16" -eq 1 ]] && R_ARGS+=(--gdn-ckpt-f16)
+  [[ "$LOOP_TURBO" -eq 1 && "$mode" != "t1" ]] && R_ARGS+=(--loop-turbo --ace-table "$ACE_TABLE")
   [[ "$LOOP_CD_OMEGA" != "0.0" && "$LOOP_CD_OMEGA" != "0" ]] && R_ARGS+=(--loop-cd-omega "$LOOP_CD_OMEGA")
   [[ "$NO_DFLASH2" -eq 1 ]]   && R_ARGS+=(--no-dflash2)
   [[ "$NO_VISION" -eq 1 ]]    && R_ARGS+=(--no-vision)
@@ -394,7 +406,7 @@ for mode in t1 t2 t3; do
   fi
 done
 
-log "Setup complete! (quant=$QUANT, ctx=$MAX_CONTEXT, uncensored_cvec=$([[ "$UNCENSORED" -eq 1 ]] && echo ON || echo OFF), loop_cd_omega=$LOOP_CD_OMEGA, gdn_ckpt_f16=$GDN_CKPT_F16)"
+log "Setup complete! (quant=$QUANT, ctx=$MAX_CONTEXT, uncensored_cvec=$([[ "$UNCENSORED" -eq 1 ]] && echo ON || echo OFF), loop_cd_omega=$LOOP_CD_OMEGA, loop_turbo=$LOOP_TURBO, gdn_ckpt_f16=$GDN_CKPT_F16)"
 cat <<EOF
 
 Next steps:

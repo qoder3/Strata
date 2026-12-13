@@ -63,6 +63,9 @@ cd strata-looped
 # Opt-in runtime uncensoring (316 KB cvec-nht.gguf, weights untouched) + LoopCD 0.15 + FP16 GDN checkpoints:
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16
 
+# Phase 2 Looped v4 turbo profile (1C): builds ACE table + SHARE_GDN=1 (30 slots), RLD, ACE-LoopPassOnly, dyn-T2:
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 --loop-turbo
+
 # Higher-bit GSQ-RCO-IQ3_S quant (recommended on 32+ GB Macs):
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --quant iq3_s
 
@@ -239,6 +242,18 @@ the server config's `env` object and restart that instance.
   test. Bytes requested from the file can differ from physical SSD traffic.
   `STRATA_METAL_KV_ADVISE=1` separately enables a macOS read hint for selected
   upcoming blocks. Keep it off when comparing layouts.
+* **Phase 2 Looped v4 turbo profile (`--loop-turbo` / Profile `1C`, opt-in):**
+  passes `STRATA_METAL_LOOP_SHARE_GDN=1` (`54 → 30` GDN slots, `-72 MiB` RAM,
+  FP16 checkpoint `59.1 → 32.8 MiB`, isolated in `spill-gdn30/`),
+  `STRATA_METAL_LOOP_RLD_MODE=1` + `STRATA_METAL_LOOP_RLD=0.25` (cosine-gated
+  LoopCD & midpoint damping), `STRATA_METAL_LOOP_ACE_TAU=0.075` (`min_pass=1`,
+  `min_k=4`) using an offline 40 KB structural importance table built by
+  `scripts/build_ace_table.py --gguf trunk40.gguf --out ace_importance_v1.bin`,
+  and on `t3` `STRATA_METAL_LOOP_DYN_T2=-0.16` (`PROBE=8`, oscillation-triggered
+  `T=3 → T=2` demotion). Measured on M4 Pro 24 GB (`7.5 GB` wired arena):
+  `50.95 → 59.12 tok/s` (`+16.0%`) on `T=3` math, `-14%..-19%` ms/round on code
+  and general prompts, clean Math `KL = 0.0059` (`98%` top-1), and `3/3` NIAH.
+  `STRATA_METAL_LOOP_DIAG=1` enables zero-overhead Looped v4 X-Ray telemetry.
 * Qwen4 accepts `"strata_prefix": {"auto": true}` per request. Set
   `"document_prefix": true` at the config root to opt in for a server.
   Use two user messages (document, question) or a single message containing

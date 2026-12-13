@@ -32,6 +32,7 @@ bash -n "$REPO_ROOT/presets/qwen4-looped-metal/setup.sh"
 bash -n "$REPO_ROOT/presets/qwen4-looped-metal/run.sh"
 "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build >/dev/null
 "$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 >/dev/null
+"$REPO_ROOT/presets/qwen4-gsq-iq3xxs-metal/setup.sh" --dry-run --skip-build --skip-vision-build --uncensored --loop-cd-omega 0.15 --gdn-ckpt-f16 --loop-turbo >/dev/null
 "$REPO_ROOT/presets/qwen4-looped-metal/setup.sh" --dry-run --skip-build >/dev/null
 
 log "5/5 Checking Metal/preset hygiene (no hardcoded local home paths)"

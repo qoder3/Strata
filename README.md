@@ -74,6 +74,9 @@ cd strata-metal
 # Power-user tuning: LoopCD-Hidden 0.15 (<think>-only) + FP16 GDN checkpoints (-47.8% ckpt RAM/SSD, 2x faster spill):
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --loop-cd-omega 0.15 --gdn-ckpt-f16
 
+# Phase 2 Looped v4 turbo profile (1C): builds ACE table + SHARE_GDN=1 (30 slots), RLD, ACE-LoopPassOnly, dyn-T2:
+./presets/qwen4-gsq-iq3xxs-metal/setup.sh --loop-cd-omega 0.15 --gdn-ckpt-f16 --loop-turbo
+
 # Optional non-destructive runtime control vector (316 KB cvec-nht.gguf, weights untouched):
 ./presets/qwen4-gsq-iq3xxs-metal/setup.sh --uncensored
 
@@ -115,11 +118,15 @@ Users unpacking a prebuilt tarball can skip compilation by passing `--skip-build
    - **Per-request `loop_passes=1|2|3`** (bit-exact `T=1` stock bypass without restarting) + **`LoopCD-Hidden`** (`--loop-cd-omega`, `--loop-cd-thinking`, per-request overrides, `-13.5%` to `-33.5%` `<think>` tokens) + **`loop_key` KV/checkpoint cache isolation**.
    - **Phase-Adaptive Depth (`STRATA_METAL_LOOP_ADAPTIVE=1`):** `T=3` inside `<think>` → `T=1 + DFlash 2` after `</think>` with clean checkpoint rewind/pruning on multi-turn park/restore.
    - **Tail-Looped `T=1` Prefill (`STRATA_METAL_LOOP_PREFILL_TAIL=2048`):** background prompt prefill at `T=1` (cloning pass-0 state across passes) + full `T=3` on the final `2048` tokens (`2.77×` faster deep prefill).
-3. **`DFlash 2` Speculative Decoding + `STRX` SSD Expert Streaming**
-   - Native Metal `DFlash 2` (`--spec 8`, block-input taps, zero-CJK `85k` draft vocab) + `GSQ-RCO` (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ1_M`) Metal kernels.
+3. **`DFlash 2` Speculative Decoding + `STRX` SSD Expert Streaming + FP16 Routed MoE**
+   - Native Metal `DFlash 2` (`--spec 8`, block-input taps, zero-CJK `85k` draft vocab) + `GSQ-RCO` (`IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`) Metal kernels.
+   - **FP16 Routed MoE (`STRATA_METAL_MOE_F16=1`, on by default):** `moe_gu16`/`moe_down16` with `kArena` streaming, `QUANT_CTAB=1` constant-memory LUTs, M4-tuned tiles, and exact `2^-6`/`*64` SwiGLU dynamic-range guard (`0` non-finite logits on 2176-tok NIAH), cutting `T=8` routed MoE kernel time by **`-42.4%`** (`45.03 → 25.93 ms`) and lifting `T=3` code throughput by **`+10.9%` e2e** (`STRATA_METAL_MOE_F16=0` to revert to FP32).
    - Single-read `STRX` expert layout (`4.38 GB/s`), bit-exact Split-MoE overlap (dual unidirectional `MTLSharedEvent`s), Core-Weighted LFU + `mlock` arena, REAP routing profiles, standalone `MADV_FREE` prefill buffers.
-4. **Opt-in FP16 GDN Checkpoint Compression (`STRATA_METAL_GDN_CKPT_F16=1`)**
-   - Compresses GDN recurrent matrices `S` inside parked snapshots and SSD spill files to IEEE FP16 while keeping conv1d history in exact FP32 (`113.1 → 59.1 MiB` per `T=3` checkpoint, **`-47.8%` GDN RAM/SSD**, **`2.1×` faster SSD spill**, auto-fallback to FP32 if `|S| > 65504`, bidirectional `FP32 ↔ FP16` spill compatibility; default `0` = exact FP32).
+4. **Opt-in Phase 2 Looped v4 Turbo Stack (`--loop-turbo` / Profile `1C`) & FP16 GDN Checkpoints**
+   - **Cross-Loop GDN Sharing (`STRATA_METAL_LOOP_SHARE_GDN=1|2`):** shares cross-loop GDN state slots (`54 → 30` slots at `mode=1`, **`-72 MiB` RAM**, **`-44.5%` FP16 checkpoint size** `59.1 → 32.8 MiB`, clean Math `KL = 0.0022`, NIAH `3/3`).
+   - **ACE-LoopPassOnly (`STRATA_METAL_ACE_TABLE`, `STRATA_METAL_LOOP_ACE_TAU=0.075`):** offline structural-norm-weighted expert pruning on loop passes `1..T-1` (`scripts/build_ace_table.py`, `40 KB` table, Math `KL = 0.0070`).
+   - **RLD Cosine-Gated LoopCD / Damping (`STRATA_METAL_LOOP_RLD_MODE=1`, `STRATA_METAL_LOOP_RLD=0.25`)** & **Oscillation-Triggered Dynamic `T=3→T=2` (`STRATA_METAL_LOOP_DYN_T2=-0.16`, `PROBE=8`):** damps oscillating loop updates and demotes oscillating `<think>` windows to `T=2` with periodic `T=3` re-probing. Combined Profile `1C` lifts wired `7.5 GB` `T=3` math decode **`+16.0%`** (`50.95 → 59.12 tok/s`) and cuts per-round latency by **`14–19%`** on code/general prompts (clean Math `KL = 0.0059`, `98%` top-1), plus zero-overhead `STRATA_METAL_LOOP_DIAG=1` X-Ray telemetry.
+   - **Opt-in FP16 GDN Checkpoint Compression (`STRATA_METAL_GDN_CKPT_F16=1`, default `0`):** compresses GDN recurrent matrices `S` inside parked snapshots and SSD spill files to IEEE FP16 while keeping conv1d history in exact FP32 (`113.1 → 59.1 MiB` at 54 slots, **`62.8 → 32.8 MiB`** with `SHARE_GDN=1`, `2.1×` faster SSD spill, auto-fallback to FP32 if `|S| > 65504`, bidirectional `FP32 ↔ FP16` spill compatibility).
 5. **Elastic CPU Vision + Opt-in Runtime Control Vectors (`cvec`)**
    - Elastic `strata-vision` sidecar (`0` idle RAM, M-RoPE pinned safe at `512K–1M`) and non-destructive Metal `cvec` projection (`cvec.metal`, `--cvec-mode project`).
 
