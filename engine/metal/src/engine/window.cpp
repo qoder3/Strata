@@ -199,6 +199,14 @@ int x16_kind(int ty) {
         default: return -1;
     }
 }
+// routed expert formats with moe_gu16 / moe_down16 instantiations (moe.metal): XF_ half-plane index (0 raw, 1 Q2_0) or -1
+int moe16_xplane(int ty) {
+    switch (ty) {
+        case ref::Q2_0: return 1;
+        case ref::IQ3_S: case ref::IQ3_XXS: case ref::IQ2_S: case ref::IQ2_XS: case ref::IQ2_XXS: case ref::IQ1_M: return 0;
+        default: return -1;
+    }
+}
 // the tiles gemv.metal instantiates gemv16 on (GV16_SET)
 bool gemv16_tile(int L, int R, int S, int K) {
     static const std::array<int, 4> t16[] = {{32, 1, 4, 1}, {32, 2, 4, 1}, {16, 1, 4, 1}, {16, 2, 4, 1}, {8, 1, 4, 1}, {8, 2, 4, 1}, {4, 2, 4, 1},
@@ -481,6 +489,9 @@ private:
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
+    bool loop_diag_active() const;
+    void loop_diag_route(std::vector<mtl::Dispatch>& ds, int l, int ntok);
+    void loop_diag_record(int Tn, int64_t pos0);
 public:
     bool looped() const { return lp_ != nullptr; }
     bool loop_prompt_ok() const;
@@ -2272,6 +2283,15 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool m4 = !m5_layout();
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
+        static const bool moe_f16_iq = !(std::getenv("STRATA_METAL_MOE_F16") && std::string(std::getenv("STRATA_METAL_MOE_F16")) == "0");
+        const bool iq16 = moe_f16_iq && moe16_xplane(tg_.type) == 0 && moe16_xplane(td.type) == 0;
+        const bool m16 = f16_enc_ && !had_gu(l) && !had_dn(l) && ((!stream_ && tg_.type == ref::Q2_0 && dq2) || iq16);
+        if (m16 && iq16) {
+            // FP16 routed GSQ-RCO tiles (expert_parity --bench, M4 Pro, QUANT_CTAB=1):
+            //   gu 32,1,4 (ntok 1..2) / 16,1,4 (ntok 3..8) and dn 8,2,4 cut IQ3_S/IQ2_* layers by -21%..-31% with 0 TG mem.
+            gl = ntok >= 3 ? 16 : 32; gr = 1; gs = 4;
+            dl = 8; dr = 2; ds_ = 4;
+        }
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
                 const char* e = std::getenv(name);
@@ -2282,7 +2302,6 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
-        const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
         if (emask_.handle) {
@@ -2299,6 +2318,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         r.tg[0] = 512;
         push(ds, r);
+        if (loop_diag_active() && !rows_ && win_head_) loop_diag_route(ds, l, ntok);
         if (!sh_after_cut) {
             GlueArgs ga{NFF, MAXT, N, TOPK};
             mtl::Dispatch d;
@@ -2321,13 +2341,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
-        g.p = m16 ? P(lib_, gun, {}, gun) : P(lib_, gun, ac, gun + ak);
+        g.p = P(lib_, gun, ac, gun + ak);
         const bool hg = had_gu(l), hd = had_dn(l);
         if (hg) had_rows(ds, lib_, "d:", XF_.b, 0, XR_, 0, ntok, N, hsx_.handle ? &hsx_ : nullptr, false);   // before the host's turn
         g.args = {mtl::Arg::B(EW, ebase), hg ? mtl::Arg::B(XR_) : mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-        if (m16) {   // x from the half plane x * 4^-(i % 4), h also as half
-            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) 2 * MAXT * N);
+        if (m16) {   // x from the format's half plane (0 raw for IQ*, 1 x * 4^-(i % 4) for Q2_0), h also as half
+            g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (size_t) moe16_xplane(tg_.type) * 2 * MAXT * N);
             g.args.push_back(mtl::Arg::B(h16_));
         }
         if (stream_)
@@ -2337,7 +2357,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         g.indirect = &plan_;
         g.ind_off = P_IGU * 4;
         mtl::Dispatch dd;
-        dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
@@ -3277,6 +3297,7 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
         std::fprintf(stderr, "strata metal: window pos %lld token %d -> %d (top %d %.4f, 2nd %d %.4f, margin %.4f) %.2f ms (GPU %.2f ms, %d dispatches)\n",
                      (long long) pos0, tokens[0], out[0], i1, lg[i1], i2, lg[i2], lg[i1] - lg[i2], now_ms() - t0, last_gpu_ms_, last_n_disp_);
     }
+    if (head && !rows_) loop_diag_record(Tn, pos0);
     return true;
 }
 

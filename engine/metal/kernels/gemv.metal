@@ -188,10 +188,12 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
                    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup uint tab[fmt16<F>::TAB];
     threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!ctab) {
+        load_tab16<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int ks = sg / RS, rs = sg % RS;
     const int li = lane % LPR;
     const int lrow0 = (rs * RG + lane / LPR) * NR;

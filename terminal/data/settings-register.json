@@ -40681,6 +40681,28 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LOOP_DIAG",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 456,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in (=1) Looped v4 X-Ray telemetry on Metal: logs per-pass core-exit convergence/oscillation (R0/R1/R2), cross-loop GDN state cosine similarity, and cross-pass MoE top-k routing overlap/tail mass. Zero allocation/overhead when unset."
+  },
+  {
    "name": "STRATA_METAL_LOOP_MM",
    "backends": [
     "metal"
@@ -40952,6 +40974,28 @@
    "note": "[auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_F16",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2283,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Metal routed MoE FP16 path (moe_gu16/moe_down16 with kArena + QUANT_CTAB) for GSQ-RCO IQ2/IQ3/IQ1_M experts under STRATA_METAL_F16=1 (default on; set =0 for FP32 A/B rollback)."
   },
   {
    "name": "STRATA_METAL_MOE_SPEC_MISS_CAP",

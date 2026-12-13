@@ -516,12 +516,16 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
                      device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
                      constant MoeArgs& a [[buffer(4)]], device const float* xs16 [[buffer(5)]],
                      device half* h16 [[buffer(6)]],
+                     device const uint* smap [[buffer(7)]], device const uchar* W1 [[buffer(8)]],
+                     device const uchar* W2 [[buffer(9)]], device const uchar* W3 [[buffer(10)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tab[fmt16<F>::TAB];
+    if (!ctab && moe_probe != 1) {
+        load_tab16<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -529,15 +533,22 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
     device const int* etok = plan + P_ETOK + c;
-    device const uchar* E = W + ex * a.gu_stride;
+    device const uchar* E = kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.gu_stride;
     device const uchar* g0 = E + a.gate_off + (ulong)row0 * a.gu_row;
     device const uchar* u0 = E + a.up_off + (ulong)row0 * a.gu_row;
-    for (int k = 0; k < ne; k += 4) {
-        const int m = min(4, ne - k);
-        if (m == 4) gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-        else if (m == 3) gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-        else if (m == 2) gu_body16<F, LPR, NR, 2>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-        else gu_body16<F, LPR, NR, 1>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+    switch (ne) {
+        case 1: gu_body16<F, LPR, NR, 1>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
+        case 2: gu_body16<F, LPR, NR, 2>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
+        case 3: gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
+        case 4: gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
+        default:
+            for (int k = 0; k < ne; k += 4) {
+                const int m = min(4, ne - k);
+                if (m == 4) gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                else if (m == 3) gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                else if (m == 2) gu_body16<F, LPR, NR, 2>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                else gu_body16<F, LPR, NR, 1>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+            }
     }
 }
 
@@ -571,36 +582,52 @@ template <int F, int LPR, int NR, int SG>
 kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h16 [[buffer(1)]],
                        device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
                        constant MoeArgs& a [[buffer(4)]],
+                       device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                       device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
-    threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tab[fmt16<F>::TAB];
+    if (!ctab) {
+        load_tab16<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[P_GEXP + g];
     const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
-    device const uchar* d0 = W + a.down_off + ex * a.d_stride + (ulong)row0 * a.d_row;
-    for (int k = 0; k < ne; k += 4) {
-        const int m = min(4, ne - k);
-        if (m == 4) dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-        else if (m == 3) dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-        else if (m == 2) dn_body16<F, LPR, NR, 2>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-        else dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+    device const uchar* d0 = (kArena ? arena_slot(smap[ex], W, W1, W2, W3) : W + ex * a.d_stride) + a.down_off + (ulong)row0 * a.d_row;
+    switch (ne) {
+        case 1: dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c, row0, li, a, tab); break;
+        case 2: dn_body16<F, LPR, NR, 2>(d0, h16, ye, plan, c, row0, li, a, tab); break;
+        case 3: dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c, row0, li, a, tab); break;
+        case 4: dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c, row0, li, a, tab); break;
+        default:
+            for (int k = 0; k < ne; k += 4) {
+                const int m = min(4, ne - k);
+                if (m == 4) dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                else if (m == 3) dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                else if (m == 2) dn_body16<F, LPR, NR, 2>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                else dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+            }
     }
 }
 #define GU16_(F, L, R, S) template [[host_name("moe_gu16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_gu16<F, L, R, S>) moe_gu16<F, L, R, S>;
 #define DN16_(F, L, R, S) template [[host_name("moe_down16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down16<F, L, R, S>) moe_down16<F, L, R, S>;
 #define GU16(F, L, R, S) GU16_(F, L, R, S)   // F expanded to its number before the name is made
 #define DN16(F, L, R, S) DN16_(F, L, R, S)
-GU16(T_Q2_0, 32, 1, 4) GU16(T_Q2_0, 32, 2, 4) GU16(T_Q2_0, 32, 4, 4) GU16(T_Q2_0, 32, 2, 2) GU16(T_Q2_0, 32, 2, 8)
-GU16(T_Q2_0, 32, 1, 8) GU16(T_Q2_0, 16, 1, 4) GU16(T_Q2_0, 16, 2, 4) GU16(T_Q2_0, 8, 1, 4) GU16(T_Q2_0, 8, 2, 4) GU16(T_Q2_0, 8, 1, 2)
-DN16(T_Q2_0R, 8, 1, 4) DN16(T_Q2_0R, 8, 2, 4) DN16(T_Q2_0R, 8, 4, 4) DN16(T_Q2_0R, 4, 1, 4) DN16(T_Q2_0R, 4, 2, 4)
-DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0R, 16, 1, 4) DN16(T_Q2_0R, 16, 2, 4)
-DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
+#define GU16_SET(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 32, 4, 4) GU16(F, 32, 2, 2) GU16(F, 32, 2, 8) \
+                    GU16(F, 32, 1, 8) GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2)
+#define DN16_SET(F) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 8, 4, 4) DN16(F, 8, 1, 8) DN16(F, 8, 2, 8) DN16(F, 4, 1, 4) \
+                    DN16(F, 4, 2, 4) DN16(F, 4, 4, 4) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4) DN16(F, 32, 1, 4) DN16(F, 2, 2, 4)
+GU16_SET(T_Q2_0)
+DN16_SET(T_Q2_0R)
+#ifdef STRATA_KQ_DOWN
+GU16_SET(T_IQ3_S) GU16_SET(T_IQ3_XXS) GU16_SET(T_IQ2_S) GU16_SET(T_IQ2_XS) GU16_SET(T_IQ2_XXS) GU16_SET(T_IQ1_M)
+DN16_SET(T_IQ3_S) DN16_SET(T_IQ3_XXS) DN16_SET(T_IQ2_S) DN16_SET(T_IQ2_XS) DN16_SET(T_IQ2_XXS) DN16_SET(T_IQ1_M)
+#endif
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)

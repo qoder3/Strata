@@ -166,7 +166,8 @@ void encode_layer(std::vector<mtl::Dispatch>& ds, const Kernels& K, const mtl::B
         d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(XPX, 4 * PLANE_X * xkind(g_gu_type)), mtl::Arg::B(h),
                   mtl::Arg::B(plan, plan_off), mtl::Arg::V(a), mtl::Arg::B(XPX, 4 * PLANE_X * 4)};
         if (g_f16) {
-            d.args[1] = mtl::Arg::B(XPX, 4 * (4 * PLANE_X + PLANE_X / 16) + 2 * PLANE_X);
+            const size_t x16_plane = g_gu_type == ref::Q2_0 ? 1 : 0;
+            d.args[1] = mtl::Arg::B(XPX, 4 * (4 * PLANE_X + PLANE_X / 16) + 2 * PLANE_X * x16_plane);
             d.args.push_back(mtl::Arg::B(*g_h16));
         }
         d.tg[0] = K.cgu.S * 32;
@@ -279,8 +280,12 @@ int main(int argc, char** argv) {
         dn = td_->type;
     }
     mtl::Context cx;
-    if (g_f16 && (gu != ref::Q2_0 || dn != ref::Q2_0 || g_dn_prep || !had_pack.empty())) {
-        std::fprintf(stderr, "EXPERT_F16: Q2_0 gate/up and down only, without --dn-prep and Hadamard\n");
+    const auto f16_ok_type = [](int t) {
+        return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::IQ3_XXS || t == ref::IQ2_S ||
+               t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M;
+    };
+    if (g_f16 && (!f16_ok_type(gu) || !f16_ok_type(dn) || g_dn_prep || !had_pack.empty())) {
+        std::fprintf(stderr, "EXPERT_F16: Q2_0 or GSQ-RCO IQ2/IQ3/IQ1_M gate/up and down only, without --dn-prep and Hadamard\n");
         return 2;
     }
     // the host defines STRATA_KQ_DOWN only for a model whose downs are K-quant / IQ4_XS / IQ3_S / GSQ-RCO (window.cpp kq_down_prelude)
@@ -437,7 +442,8 @@ int main(int argc, char** argv) {
         K.prep = cx.pipeline(lib, "xprep");
         K.comb = cx.pipeline(lib, "moe_combine");
         K.gu = cx.pipeline(lib, kname(g_f16 ? "moe_gu16" : "moe_gu", gu, a), mtl::Constants().i(22, std::getenv("MOE_PROBE") ? std::atoi(std::getenv("MOE_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr));
-        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b));
+        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b),
+                           mtl::Constants().b(23, std::getenv("QUANT_CTAB") != nullptr));
         K.cgu = a;
         K.cdn = b;
         if (std::getenv("PIPE_INFO"))

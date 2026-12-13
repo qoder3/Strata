@@ -98,6 +98,15 @@ struct Window::LoopA {
     // cd_omega (per-token LoopCD weight), and the entry's normed rows
     int rows_cap = 0;
     mtl::Buffer anchor, mprev, m0, cd_omega, ns, na, rms, rms_ns, rms_d, tmp;
+    // STRATA_METAL_LOOP_DIAG=1 (opt-in Looped v4 X-Ray telemetry; zero allocation/overhead when off)
+    bool diag = false;
+    mtl::Buffer m2_diag, diag_ids, diag_wts;
+    int64_t diag_wins = 0, diag_toks = 0, diag_neg_cos = 0, diag_route_toks = 0, diag_pos_base = -1;
+    double diag_rel1 = 0, diag_rel2 = 0, diag_ratio = 0, diag_cos12 = 0, diag_r01 = 0, diag_r12 = 0;
+    struct DiagBucket { int64_t n = 0, neg = 0; double rel1 = 0, rel2 = 0, ratio = 0, cos12 = 0; };
+    DiagBucket diag_bkt[4];   // decode token buckets: [0..15], [16..47], [48..127], [128+]
+    double diag_ov01[32]{}, diag_ov12[32]{}, diag_ov02[32]{}, diag_t1_01[32]{}, diag_t1_12[32]{};
+    double diag_wtop4[3]{}, diag_wtail4[3]{}, diag_wtail2[3]{};
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
         return it == lora.end() ? nullptr : &it->second;
@@ -441,7 +450,15 @@ bool Window::loop_open(std::string& err) {
     req_cd_omega_ = lp_->dual ? 0.0f : g_loop_cd_omega;
     req_cd_thinking_ = g_loop_cd_thinking;
     loop_ensure_rows(MAXT);
-    if (loop_cd_active(lp_->T)) loop_ensure_m0(MAXT);
+    lp_->diag = std::getenv("STRATA_METAL_LOOP_DIAG") && std::atoi(std::getenv("STRATA_METAL_LOOP_DIAG")) != 0;
+    if (loop_cd_active(lp_->T) || lp_->diag) loop_ensure_m0(MAXT);
+    if (lp_->diag) {
+        const int ncore = std::max(1, lp_->core_end - lp_->core_start);
+        lp_->m2_diag = cx_->alloc((size_t) MAXT * HC * N * 4);
+        lp_->diag_ids = cx_->alloc((size_t) 3 * ncore * MAXT * TOPK * 4);
+        lp_->diag_wts = cx_->alloc((size_t) 3 * ncore * MAXT * TOPK * 4);
+        std::fprintf(stderr, "strata metal: STRATA_METAL_LOOP_DIAG=1 enabled (Looped v4 X-Ray, ncore=%d)\n", ncore);
+    }
     return true;
 }
 
@@ -981,7 +998,7 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
         if (l == L.core_start - 1) { loop_materialize(ds, l, Tn); loop_copy(ds, R_, L.anchor, Tn); }
     }
     loop_materialize(ds, L.core_end - 1, Tn);
-    if (cd) loop_copy(ds, R_, L.m0, Tn);
+    if (cd || L.diag) loop_copy(ds, R_, L.m0, Tn);
     for (int p = 1; p < eff_T; ++p) {
         loop_copy(ds, R_, L.mprev, Tn);
         pass_ = p;
@@ -993,8 +1010,170 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
             loop_materialize(ds, l, Tn);
         }
     }
+    if (L.diag && eff_T >= 3 && L.m2_diag.handle) loop_copy(ds, R_, L.m2_diag, Tn);
     if (cd) loop_cd_apply(ds, R_, Tn);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
+}
+
+bool Window::loop_diag_active() const { return lp_ != nullptr && lp_->diag; }
+
+void Window::loop_diag_route(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
+    LoopA& L = *lp_;
+    if (!L.diag || !L.core(l) || pass_ < 0 || pass_ >= 3 || !L.diag_ids.handle) return;
+    const int ncore = L.core_end - L.core_start;
+    const size_t off = (size_t) (pass_ * ncore + (l - L.core_start)) * MAXT * TOPK * 4;
+    const uint32_t n = (uint32_t) (ntok * TOPK);
+    mtl::Dispatch d1, d2;
+    d1.p = P(L.lib, "loop_copy", {}, "loop_copy");
+    d1.args = {mtl::Arg::B(ids_), mtl::Arg::B(L.diag_ids, off), mtl::Arg::V(n)};
+    d1.grid[0] = (n + 255) / 256; d1.tg[0] = 256;
+    nb_ = false;
+    push(ds, d1);
+    d2.p = d1.p;
+    d2.args = {mtl::Arg::B(wts_), mtl::Arg::B(L.diag_wts, off), mtl::Arg::V(n)};
+    d2.grid[0] = (n + 255) / 256; d2.tg[0] = 256;
+    nb_ = true;
+    push(ds, d2);
+}
+
+void Window::loop_diag_record(int Tn, int64_t pos0) {
+    if (!lp_ || !lp_->diag) return;
+    const int eff_T = adaptive_t1_ ? 1 : active_loop_passes();
+    if (eff_T < 3) return;
+    LoopA& L = *lp_;
+    if (L.diag_pos_base < 0 || pos0 < L.diag_pos_base) L.diag_pos_base = pos0;
+    const size_t hd = (size_t) HC * N;
+    const float* r0 = L.m0.as<float>();
+    const float* r1 = L.mprev.as<float>();
+    const float* r2 = L.m2_diag.as<float>();
+    for (int t = 0; t < Tn; ++t) {
+        const float* p0 = r0 + (size_t) t * hd;
+        const float* p1 = r1 + (size_t) t * hd;
+        const float* p2 = r2 + (size_t) t * hd;
+        double n0 = 0, n1 = 0, n2 = 0, d1n = 0, d2n = 0, d12 = 0, dot01 = 0, dot12 = 0;
+        for (size_t i = 0; i < hd; ++i) {
+            const double a = p0[i], b = p1[i], c = p2[i];
+            const double d1 = b - a, d2 = c - b;
+            n0 += a * a; n1 += b * b; n2 += c * c;
+            d1n += d1 * d1; d2n += d2 * d2; d12 += d1 * d2;
+            dot01 += a * b; dot12 += b * c;
+        }
+        const double rel1 = std::sqrt(d1n / std::max(n0, 1e-12));
+        const double rel2 = std::sqrt(d2n / std::max(n1, 1e-12));
+        const double ratio = std::sqrt(d2n / std::max(d1n, 1e-12));
+        const double cos12 = d12 / std::sqrt(std::max(d1n * d2n, 1e-12));
+        const double r01 = dot01 / std::sqrt(std::max(n0 * n1, 1e-12));
+        const double r12 = dot12 / std::sqrt(std::max(n1 * n2, 1e-12));
+        ++L.diag_toks;
+        if (cos12 < 0.0) ++L.diag_neg_cos;
+        L.diag_rel1 += rel1; L.diag_rel2 += rel2; L.diag_ratio += ratio;
+        L.diag_cos12 += cos12; L.diag_r01 += r01; L.diag_r12 += r12;
+        const int64_t age = (pos0 + t) - L.diag_pos_base;
+        const int bi = age < 16 ? 0 : (age < 48 ? 1 : (age < 128 ? 2 : 3));
+        auto& bk = L.diag_bkt[bi];
+        ++bk.n; if (cos12 < 0.0) ++bk.neg;
+        bk.rel1 += rel1; bk.rel2 += rel2; bk.ratio += ratio; bk.cos12 += cos12;
+    }
+    const int ncore = std::min(32, L.core_end - L.core_start);
+    const int* dids = L.diag_ids.as<int>();
+    const float* dwts = L.diag_wts.as<float>();
+    for (int t = 0; t < Tn; ++t) {
+        ++L.diag_route_toks;
+        for (int s = 0; s < ncore; ++s) {
+            const int* e0 = dids + (size_t) ((0 * ncore + s) * MAXT * TOPK + t * TOPK);
+            const int* e1 = dids + (size_t) ((1 * ncore + s) * MAXT * TOPK + t * TOPK);
+            const int* e2 = dids + (size_t) ((2 * ncore + s) * MAXT * TOPK + t * TOPK);
+            int c01 = 0, c12 = 0, c02 = 0;
+            for (int i = 0; i < TOPK; ++i) {
+                for (int j = 0; j < TOPK; ++j) {
+                    if (e0[i] == e1[j]) ++c01;
+                    if (e1[i] == e2[j]) ++c12;
+                    if (e0[i] == e2[j]) ++c02;
+                }
+            }
+            L.diag_ov01[s] += (double) c01 / TOPK;
+            L.diag_ov12[s] += (double) c12 / TOPK;
+            L.diag_ov02[s] += (double) c02 / TOPK;
+            if (e0[0] == e1[0]) L.diag_t1_01[s] += 1.0;
+            if (e1[0] == e2[0]) L.diag_t1_12[s] += 1.0;
+            for (int p = 0; p < 3; ++p) {
+                const float* w = dwts + (size_t) ((p * ncore + s) * MAXT * TOPK + t * TOPK);
+                double top4 = 0, tail4 = 0, tail2 = 0;
+                for (int k = 0; k < TOPK; ++k) {
+                    if (k < 4) top4 += w[k];
+                    if (k >= TOPK - 4) tail4 += w[k];
+                    if (k >= TOPK - 2) tail2 += w[k];
+                }
+                L.diag_wtop4[p] += top4;
+                L.diag_wtail4[p] += tail4;
+                L.diag_wtail2[p] += tail2;
+            }
+        }
+    }
+    ++L.diag_wins;
+    if (L.diag_wins == 8 || L.diag_wins == 24 || L.diag_wins % 32 == 0) {
+        const double nt = (double) std::max<int64_t>(1, L.diag_toks);
+        const double rt = (double) std::max<int64_t>(1, L.diag_route_toks);
+        double ov01 = 0, ov12 = 0, ov02 = 0, t1_01 = 0, t1_12 = 0;
+        for (int s = 0; s < ncore; ++s) {
+            ov01 += L.diag_ov01[s]; ov12 += L.diag_ov12[s]; ov02 += L.diag_ov02[s];
+            t1_01 += L.diag_t1_01[s]; t1_12 += L.diag_t1_12[s];
+        }
+        ov01 /= (rt * ncore); ov12 /= (rt * ncore); ov02 /= (rt * ncore);
+        t1_01 /= (rt * ncore); t1_12 /= (rt * ncore);
+        std::fprintf(stderr,
+            "LOOP_DIAG win=%lld toks=%lld | rel1=%.4f rel2=%.4f ratio(d2/d1)=%.4f cos(d2,d1)=%.4f neg_cos=%.1f%% | cos(R0,R1)=%.5f cos(R1,R2)=%.5f\n",
+            (long long) L.diag_wins, (long long) L.diag_toks,
+            L.diag_rel1 / nt, L.diag_rel2 / nt, L.diag_ratio / nt, L.diag_cos12 / nt,
+            100.0 * (double) L.diag_neg_cos / nt, L.diag_r01 / nt, L.diag_r12 / nt);
+        const char* bnames[4] = {"0..15", "16..47", "48..127", "128+"};
+        for (int bi = 0; bi < 4; ++bi) {
+            const auto& bk = L.diag_bkt[bi];
+            if (bk.n > 0)
+                std::fprintf(stderr, "  LOOP_DIAG_BKT[%s] n=%lld rel1=%.4f rel2=%.4f ratio=%.4f cos12=%.4f neg=%.1f%%\n",
+                             bnames[bi], (long long) bk.n, bk.rel1 / bk.n, bk.rel2 / bk.n, bk.ratio / bk.n,
+                             bk.cos12 / bk.n, 100.0 * (double) bk.neg / bk.n);
+        }
+        const double rtot = rt * ncore;
+        std::fprintf(stderr,
+            "  LOOP_DIAG_MOE ov01=%.3f ov12=%.3f ov02=%.3f | top1_01=%.3f top1_12=%.3f | w_top4=(%.3f,%.3f,%.3f) w_tail4=(%.3f,%.3f,%.3f) w_tail2=(%.3f,%.3f,%.3f)\n",
+            ov01, ov12, ov02, t1_01, t1_12,
+            L.diag_wtop4[0] / rtot, L.diag_wtop4[1] / rtot, L.diag_wtop4[2] / rtot,
+            L.diag_wtail4[0] / rtot, L.diag_wtail4[1] / rtot, L.diag_wtail4[2] / rtot,
+            L.diag_wtail2[0] / rtot, L.diag_wtail2[1] / rtot, L.diag_wtail2[2] / rtot);
+        // Cross-loop GDN state cosine similarity across all 12 core GDN layers
+        const int saved_pass = pass_;
+        double g_c01 = 0, g_c12 = 0, g_c02 = 0, g_rel12 = 0, g_min12 = 1.0;
+        int ng = 0;
+        const size_t nels = GST_B / 4;
+        for (int l = L.core_start; l < L.core_end; ++l) {
+            if (l % G_QI == G_QI - 1) continue;
+            pass_ = 0; const int g0 = loop_gi(l);
+            pass_ = 1; const int g1 = loop_gi(l);
+            pass_ = 2; const int g2 = loop_gi(l);
+            const float* s0 = gst_[(size_t) g0].as<float>();
+            const float* s1 = gst_[(size_t) g1].as<float>();
+            const float* s2 = gst_[(size_t) g2].as<float>();
+            double a0 = 0, a1 = 0, a2 = 0, d01 = 0, d12 = 0, d02 = 0, diff12 = 0;
+            for (size_t i = 0; i < nels; ++i) {
+                const double v0 = s0[i], v1 = s1[i], v2 = s2[i];
+                a0 += v0 * v0; a1 += v1 * v1; a2 += v2 * v2;
+                d01 += v0 * v1; d12 += v1 * v2; d02 += v0 * v2;
+                const double dd = v2 - v1; diff12 += dd * dd;
+            }
+            const double c01 = d01 / std::sqrt(std::max(a0 * a1, 1e-12));
+            const double c12 = d12 / std::sqrt(std::max(a1 * a2, 1e-12));
+            const double c02 = d02 / std::sqrt(std::max(a0 * a2, 1e-12));
+            const double rl12 = std::sqrt(diff12 / std::max(a1, 1e-12));
+            g_c01 += c01; g_c12 += c12; g_c02 += c02; g_rel12 += rl12;
+            g_min12 = std::min(g_min12, c12);
+            ++ng;
+        }
+        pass_ = saved_pass;
+        if (ng > 0)
+            std::fprintf(stderr, "  LOOP_DIAG_GDN(%d layers) cos(S0,S1)=%.5f cos(S1,S2)=%.5f (min=%.5f) cos(S0,S2)=%.5f relL2(S2-S1)=%.4f\n",
+                         ng, g_c01 / ng, g_c12 / ng, g_min12, g_c02 / ng, g_rel12 / ng);
+    }
 }
 
