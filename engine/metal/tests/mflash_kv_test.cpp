@@ -135,6 +135,86 @@ void convert_snapshot(bool packed_source) {
         kv.close();
     }
 }
+
+// Verify pin_epoch/unpin_epoch protects an in-flight GPU slice while the next slice forces heavy CLOCK evictions.
+void test_pin_epoch() {
+    constexpr int cells = 32768, hot = 8192, chunk = 512, budget = 2048;
+    std::string err;
+    setenv("STRATA_METAL_KV_POLICY", "clock", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    setenv("STRATA_METAL_KV_PACKED", "1", 1);
+    setenv("STRATA_METAL_KV_PIPE", "1", 1);
+    MFlashKv kv;
+    check(kv.init(1, cells, hot, 4, 4, 4, "", err), "pin init");
+    check(kv.pipe_rows() == 256, "pipe=1 default rows");
+    std::vector<int32_t> physical[4], logical[4];
+    for (int i = 0; i < 4; ++i) {
+        physical[i].resize(hot);
+        logical[i].resize(cells);
+        for (int c = 0; c < cells; ++c) logical[i][c] = i * cells + c + 17;
+    }
+    kv.bind_layer(0, physical[0].data(), physical[1].data(), physical[2].data(), physical[3].data());
+    for (int pos = 0; pos < cells; pos += chunk) {
+        int32_t map[chunk];
+        kv.prepare_write(0, pos, chunk, map);
+        for (int j = 0; j < chunk; ++j)
+            for (int i = 0; i < 4; ++i) physical[i][map[j]] = logical[i][pos + j];
+    }
+    kv.flush_all();
+    check(kv.is_cold_active(0, cells), "cold active");
+
+    // Build 12 rows spanning disjoint cold blocks; cap each slice to max_batch_blocks()/2.
+    const int pipe_cap = std::max(514, kv.max_batch_blocks() / 2);
+    constexpr int n_rows = 12;
+    std::vector<int32_t> orig((size_t) n_rows * budget);
+    for (int r = 0; r < n_rows; ++r) {
+        const int base = (r * 640) % (cells - budget);
+        for (int c = 0; c < budget; ++c) orig[(size_t) r * budget + c] = base + c;
+    }
+    std::vector<int32_t> ids = orig;
+    int t0 = 0;
+    int ns_prev = kv.plan_prefill_slice(cells - n_rows, t0, n_rows, ids.data(), budget, pipe_cap);
+    check(ns_prev >= 1 && ns_prev < n_rows, "pipe_cap splits rows");
+    kv.resolve_qids(0, ns_prev, cells - n_rows + t0, ids.data() + (size_t) t0 * budget, budget, false, true);
+    int prev_t0 = t0;
+    t0 += ns_prev;
+
+    while (t0 < n_rows) {
+        // Pin previous slice (simulating in-flight GPU qsa_flash reading physical[] via ids[prev_t0..prev_t0+ns_prev))
+        kv.pin_epoch(0);
+        const int ns = kv.plan_prefill_slice(cells - n_rows, t0, n_rows, ids.data(), budget, pipe_cap);
+        kv.resolve_qids(0, ns, cells - n_rows + t0, ids.data() + (size_t) t0 * budget, budget, false, true);
+        // Verify BOTH previous (pinned) slice AND newly resolved slice are 100% intact in physical[]!
+        for (int j = prev_t0 * budget; j < (prev_t0 + ns_prev) * budget; ++j) {
+            const int s = ids[j];
+            check(s >= 0 && s < hot, "pinned slot range");
+            for (int i = 0; i < 4; ++i) check(physical[i][s] == logical[i][orig[j]], "pinned slice clobbered!");
+        }
+        for (int j = t0 * budget; j < (t0 + ns) * budget; ++j) {
+            const int s = ids[j];
+            check(s >= 0 && s < hot, "next slot range");
+            for (int i = 0; i < 4; ++i) check(physical[i][s] == logical[i][orig[j]], "next slice mismatch!");
+        }
+        kv.unpin_epoch(0);
+        prev_t0 = t0;
+        ns_prev = ns;
+        t0 += ns;
+    }
+    check(kv.check_io(err), "pin I/O");
+    kv.close();
+
+    // Validate STRATA_METAL_KV_PIPE parsing
+    setenv("STRATA_METAL_KV_PIPE", "auto", 1);
+    check(kv.init(1, 16384, 8192, 4, 4, 4, "", err) && kv.pipe_rows() == 256, "pipe=auto");
+    setenv("STRATA_METAL_KV_PIPE", "128", 1);
+    check(kv.init(1, 16384, 8192, 4, 4, 4, "", err) && kv.pipe_rows() == 128, "pipe=128");
+    for (const char* bad : {"-1", "8", "2048", "abc"}) {
+        setenv("STRATA_METAL_KV_PIPE", bad, 1);
+        check(!kv.init(1, 16384, 8192, 4, 4, 4, "", err), "invalid pipe");
+    }
+    unsetenv("STRATA_METAL_KV_PIPE");
+    unsetenv("STRATA_METAL_KV_PACKED");
+}
 }  // namespace
 
 int main() {
@@ -185,5 +265,6 @@ int main() {
     check(!kv.init(1, 16384, 8192, 4, 4, 4, "", err), "invalid policy");
     convert_snapshot(false);
     convert_snapshot(true);
+    test_pin_epoch();
     std::puts("MFlashKV host parity PASS");
 }

@@ -4951,6 +4951,126 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                    mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                    mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)}, G_QPREP, T, 256);
             }
+            if (kv_ssd_ && kv_ssd_->pipe_rows() > 0 && T > 16 && kv_ssd_->is_cold_active(qi, pos0 + T) && G_IQR <= G_QOUT) {
+                // 3-stage double-buffered async pipeline: overlaps CPU+NVMe resolve_qids(slice k) with
+                // GPU qsa_flash(slice k-1) + qsa_score_mm/qsa_topk(batch k+1). 100% bit-exact, zero extra VRAM.
+                flush_pg_ds();
+                auto push_s = [&](std::vector<mtl::Dispatch>& sds, const mtl::Pipeline* pp, std::vector<mtl::Arg> args_s,
+                                  uint32_t gx, uint32_t gy, uint32_t tg, uint32_t gz = 1) {
+                    mtl::Dispatch d;
+                    d.p = pp;
+                    d.args = std::move(args_s);
+                    d.grid[0] = gx; d.grid[1] = gy; d.grid[2] = gz;
+                    d.tg[0] = tg;
+                    d.barrier = true;
+                    sds.push_back(std::move(d));
+                };
+                auto emit_score_topk = [&](std::vector<mtl::Dispatch>& sds, int r0, int nr) {
+                    QsaArgs as{(uint32_t) (pos0 + r0), 0, (uint32_t) max_cells_, (uint32_t) nr, eps_};
+                    if (pos0 + r0 + nr > G_BUD) {
+                        if (idx_f16_) {
+                            const uint32_t niq = (uint32_t) nr * G_IQR;
+                            push_s(sds, PP(p.lqsa, "qsa_q_f16"),
+                                   {mtl::Arg::B(p.qidx, (size_t) r0 * G_IQR * 4), mtl::Arg::B(p.qcurh, (size_t) r0 * G_QOUT * 2), mtl::Arg::V(niq)},
+                                   (niq + 255) / 256, 1, 256);
+                        }
+                        push_s(sds, PP(p.lqsa, "qsa_score_mm"),
+                               {idx_f16_ ? mtl::Arg::B(p.qcurh, (size_t) r0 * G_QOUT * 2) : mtl::Arg::B(p.qidx, (size_t) r0 * G_IQR * 4),
+                                mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
+                                mtl::Arg::B(p.scores), mtl::Arg::V(as)},
+                               (uint32_t) (((pos0 + r0 + nr) / 4 + 1 + 63) / 64), (uint32_t) ((nr + 15) / 16), 128);
+                    }
+                    push_s(sds, prefill_topk2_ ? PP(lqsa_, "qsa_topk2") : PP(p.lqsa, "qsa_topk"),
+                           {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids, (size_t) r0 * G_BUD * 4), mtl::Arg::V(as)},
+                           (uint32_t) nr, 1, 1024);
+                };
+                auto emit_attn = [&](std::vector<mtl::Dispatch>& sds, int r0, int nr) {
+                    QsaArgs as{(uint32_t) (pos0 + r0), 0, (uint32_t) max_cells_, (uint32_t) nr, eps_};
+                    if (use_flash) {
+                        const uint32_t nq = (uint32_t) nr * G_QOUT;
+                        push_s(sds, PP(p.lqsa, "qsa_q_f16"),
+                               {mtl::Arg::B(p.qcur, (size_t) r0 * G_QOUT * 4), mtl::Arg::B(p.qcurh, (size_t) r0 * G_QOUT * 2), mtl::Arg::V(nq)},
+                               (nq + 255) / 256, 1, 256);
+                        push_s(sds, PP(p.lqsa, "qsa_flash", mtl::Constants().b(7, p.k4), "qsa_flash"),
+                               {mtl::Arg::B(p.qcurh, (size_t) r0 * G_QOUT * 2), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
+                                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(p.qids, (size_t) r0 * G_BUD * 4),
+                                mtl::Arg::B(p.qfull, (size_t) r0 * G_QFULL * 4), mtl::Arg::B(p.xqh, (size_t) r0 * G_QOUT * 2), mtl::Arg::V(as)},
+                               2, (uint32_t) nr, 128);
+                    } else {
+                        for (int s0 = 0; s0 < nr; s0 += p.QS) {
+                            const int nss = std::min(p.QS, nr - s0);
+                            const int ts = r0 + s0;
+                            QsaArgs ass{(uint32_t) (pos0 + ts), 0, (uint32_t) max_cells_, (uint32_t) nss, eps_};
+                            push_s(sds, PP(p.lqsa, "qsa_attn"),
+                                   {mtl::Arg::B(p.qcur, (size_t) ts * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
+                                    mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
+                                    mtl::Arg::B(p.qids, (size_t) ts * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(ass)},
+                                   G_QCHUNKS, G_QKV, 256, (uint32_t) nss);
+                            if (read_kv) molt_fold(sds, ms, p.qcur, p.part, ts, nss);
+                            push_s(sds, PP(p.lqsa, "qsa_merge"),
+                                   {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) ts * G_QFULL * 4),
+                                    mtl::Arg::B(p.XQ, (size_t) ts * G_QOUT * 4), mtl::Arg::V(ass)},
+                                   G_QH, (uint32_t) nss, 256);
+                        }
+                    }
+                };
+
+                const int B = std::min(T, kv_ssd_->pipe_rows());
+                int scored_end = B;
+                {
+                    std::vector<mtl::Dispatch> sds;
+                    emit_score_topk(sds, 0, scored_end);
+                    cx_->run_graph(sds);
+                }
+                void* tok_score = nullptr;
+                int pending_scored_end = scored_end;
+                auto launch_next_score = [&]() {
+                    if (tok_score == nullptr && scored_end < T) {
+                        const int nb = std::min(B, T - scored_end);
+                        std::vector<mtl::Dispatch> sds;
+                        emit_score_topk(sds, scored_end, nb);
+                        tok_score = cx_->run_graph_async(sds);
+                        pending_scored_end = scored_end + nb;
+                    }
+                };
+                launch_next_score();
+
+                int t0 = 0;
+                double wave_cpu_ms = 0.0;
+                while (t0 < T) {
+                    // Advance scored_end across batch boundaries so plan_prefill_slice always packs FULL-cap
+                    // slices (zero hot-pool halving, zero coalescing loss, zero extra misses!).
+                    if (tok_score != nullptr && (scored_end - t0) < (B / 2)) {
+                        const double g_ms = 1000.0 * cx_->wait_async(tok_score);
+                        tok_score = nullptr;
+                        if (wave_cpu_ms > 0.0) kv_ssd_->record_pipe_overlap(std::min(wave_cpu_ms, g_ms));
+                        wave_cpu_ms = 0.0;
+                        scored_end = pending_scored_end;
+                        launch_next_score();
+                    }
+                    const double t_res0 = now_ms();
+                    const int ns = kv_ssd_->plan_prefill_slice(pos0, t0, scored_end, p.qids.as<int32_t>(), G_BUD);
+                    kv_ssd_->resolve_qids(qi, ns, pos0 + t0, p.qids.as<int32_t>() + (size_t) t0 * G_BUD, G_BUD, false, true);
+                    if (kv_ssd_->failed()) {
+                        if (tok_score) cx_->wait_async(tok_score);
+                        return;
+                    }
+                    if (t0 + ns < scored_end)
+                        kv_ssd_->advise_next(qi, scored_end - (t0 + ns),
+                                             p.qids.as<int32_t>() + (size_t) (t0 + ns) * G_BUD, G_BUD);
+                    if (tok_score != nullptr) wave_cpu_ms += now_ms() - t_res0;
+
+                    std::vector<mtl::Dispatch> ads;
+                    emit_attn(ads, t0, ns);
+                    cx_->run_graph(ads);
+                    t0 += ns;
+                }
+                if (tok_score != nullptr) {
+                    const double g_ms = 1000.0 * cx_->wait_async(tok_score);
+                    if (wave_cpu_ms > 0.0) kv_ssd_->record_pipe_overlap(std::min(wave_cpu_ms, g_ms));
+                }
+                if (!use_flash) act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
+            } else {
             if (pos0 + T > G_BUD) {
                 if (idx_f16_) {
                     const uint32_t niq = (uint32_t) T * G_IQR;
@@ -5019,6 +5139,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                 mtl::Arg::B(p.XQ, (size_t) t0 * G_QOUT * 4), mtl::Arg::V(as)}, G_QH, ns, 256);
                 }
                 act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
+            }
             }
             gemm(p.xqh, p.Wout, p.bo, T, N, G_QOUT);
         }

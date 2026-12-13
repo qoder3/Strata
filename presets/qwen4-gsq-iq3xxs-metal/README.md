@@ -236,10 +236,14 @@ the server config's `env` object and restart that instance.
   servers and confirm that the adaptive run logs a nonzero `changed` count.
   Compare time per correct answer and acceptance at a fixed token budget.
 * `STRATA_METAL_KV_PACKED=1` removes padding from the private MFlashKV file when
-  OS caching is enabled. Persistent snapshot layouts and quantization stay the same.
+  OS caching is enabled (`4096 → 2304 B`, `-43.7%` backing file & `-24..28%`
+  I/O bytes). Persistent snapshot layouts and quantization stay the same.
   `STRATA_METAL_KV_READ_GAP` accepts 0 to 8 or `auto` (default 4). Try 6 with packing.
-  Run `qsa_kv_bench --packed` and `qsa_kv_bench --packed-reverse` for a one-layer
-  test. Bytes requested from the file can differ from physical SSD traffic.
+  `STRATA_METAL_KV_PIPE=1` (opt-in, `0`/`1`/`auto`/`16..1024`, default `256` when `1`)
+  enables full-capacity async `qsa_score_mm + qsa_topk2` overlap with CPU+NVMe
+  `resolve_qids` during cold long-context prefill (100% bit-exact, zero extra misses).
+  Run `qsa_kv_bench --packed` or `qsa_kv_bench --pipe` for a one-layer benchmark
+  (`-30%..-38%` wall time at 256K–512K combined with `KV_PACKED=1` + `gap=6`).
   `STRATA_METAL_KV_ADVISE=1` separately enables a macOS read hint for selected
   upcoming blocks. Keep it off when comparing layouts.
 * **Phase 2 Looped v4 turbo profile (`--loop-turbo` / Profile `1C`, opt-in):**

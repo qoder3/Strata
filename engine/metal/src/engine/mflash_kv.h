@@ -55,6 +55,9 @@ public:
         }
         // Workers start at generation zero. No previous batch may be seen on re-init.
         job_gen_ = 0;
+        target_workers_ = 0;
+        claimed_workers_ = 0;
+        workers_done_ = 0;
         read_gap_ = kMaxReadGap;
         const char* gap = std::getenv("STRATA_METAL_KV_READ_GAP");
         if (gap && *gap) {
@@ -62,11 +65,28 @@ public:
             else if (!gap[1] && *gap >= '0' && *gap <= '8') read_gap_ = *gap - '0';
             else { err = "STRATA_METAL_KV_READ_GAP expects auto or a digit from 0 to 8"; return false; }
         }
+        pipe_rows_ = 0;
+        const char* pipe = std::getenv("STRATA_METAL_KV_PIPE");
+        if (pipe && *pipe) {
+            if (std::strcmp(pipe, "0") == 0) pipe_rows_ = 0;
+            else if (std::strcmp(pipe, "1") == 0 || std::strcmp(pipe, "auto") == 0) pipe_rows_ = 256;
+            else {
+                char* end = nullptr;
+                const long v = std::strtol(pipe, &end, 10);
+                if (!end || *end != '\0' || v < 16 || v > 1024) {
+                    err = "STRATA_METAL_KV_PIPE expects 0, 1, auto, or a batch size from 16 to 1024";
+                    return false;
+                }
+                pipe_rows_ = (int) v;
+            }
+        }
         io_failed_ = false;
         read_runs_ = advised_bytes_ = 0;
         hits_ = misses_ = evicts_ = 0;
         flushes_ = read_bytes_ = write_bytes_ = 0;
         resolve_ms_ = 0;
+        pipe_overlap_ms_ = 0;
+        pipe_waves_ = 0;
         n_qsa_ = n_qsa;
         max_cells_ = max_cells;
         n_logical_blks_ = (int) ((max_cells + kBlk - 1) / kBlk);
@@ -117,6 +137,7 @@ public:
 #endif
 
         layers_.resize((size_t) n_qsa_);
+        plan_seen_.assign((size_t) ((n_logical_blks_ + 63) / 64), 0ULL);
         for (int qi = 0; qi < n_qsa_; ++qi) {
             Layer& L = layers_[(size_t) qi];
             L.blk_to_slot.assign((size_t) n_logical_blks_, -1);
@@ -127,6 +148,7 @@ public:
             L.slot_epoch.assign((size_t) n_hot_blks_, 0);
             L.clock_hand = 0;
             L.epoch = 1;
+            L.gpu_pinned_epoch = 0;
             L.used_slots = 0;
         }
 
@@ -139,10 +161,11 @@ public:
 
         std::fprintf(stderr,
                      "strata metal: MFlashKV ON (hot=%d cells / %d blocks = %.1f MiB RAM across %d QSA layers; "
-                     "logical=%lld cells, disk block=%zu B %s, %d I/O threads, policy=%s)\n",
+                     "logical=%lld cells, disk block=%zu B %s, %d I/O threads, policy=%s%s)\n",
                      hot_cells(), n_hot_blks_,
                      (double) n_qsa_ * (double) hot_cells() * (double) (k_row_b_ + v_row_b_ + 2 * sc_row_b_) / (1024.0 * 1024.0),
-                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_, reuse_ ? "reuse" : "clock");
+                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_, reuse_ ? "reuse" : "clock",
+                     pipe_rows_ > 0 ? (", pipe=" + std::to_string(pipe_rows_)).c_str() : "");
         return true;
     }
 
@@ -175,11 +198,28 @@ public:
     int hot_cells() const { return n_hot_blks_ * kBlk; }
     int hot_blocks() const { return n_hot_blks_; }
     int n_qsa() const { return n_qsa_; }
+    int pipe_rows() const { return pipe_rows_; }
     // Safe upper bound of distinct blocks that can simultaneously be pinned in one resolve batch
     int max_batch_blocks() const { return std::max(514, n_hot_blks_ - kSinkBlks - 16); }
 
     bool has_evicted(int qi) const {
         return qi >= 0 && qi < n_qsa_ && layers_[(size_t) qi].evicted_any;
+    }
+
+    bool is_cold_active(int qi, int64_t pos_end) const {
+        return qi >= 0 && qi < n_qsa_ && (layers_[(size_t) qi].evicted_any || pos_end > hot_cells());
+    }
+
+    // Protect the current epoch's hot-pool slots while an async GPU attention slice reads them.
+    void pin_epoch(int qi) {
+        if (qi >= 0 && qi < n_qsa_) layers_[(size_t) qi].gpu_pinned_epoch = layers_[(size_t) qi].epoch;
+    }
+    void unpin_epoch(int qi) {
+        if (qi >= 0 && qi < n_qsa_) layers_[(size_t) qi].gpu_pinned_epoch = 0;
+    }
+    void record_pipe_overlap(double overlap_ms) {
+        pipe_overlap_ms_ += overlap_ms;
+        ++pipe_waves_;
     }
 
     void reset_layer(int qi, bool clear_disk_flags = false) {
@@ -193,6 +233,7 @@ public:
         std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
         L.clock_hand = 0;
         L.epoch = 1;
+        L.gpu_pinned_epoch = 0;
         L.used_slots = 0;
         L.evicted_any = false;
     }
@@ -205,11 +246,7 @@ public:
     // Leaves those blocks pinned in the current `L.epoch` so the following `resolve_qids` never evicts them.
     void prepare_write(int qi, int64_t pos0, int Tn, int32_t* wmap_out) {
         Layer& L = layers_[(size_t) qi];
-        ++L.epoch;
-        if (L.epoch == 0) {
-            std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
-            L.epoch = 1;
-        }
+        advance_epoch(L);
         const int b0 = (int) (pos0 >> kBlkShift);
         const int b1 = (int) ((pos0 + Tn - 1) >> kBlkShift);
 
@@ -261,16 +298,9 @@ public:
                       bool init_identity_if_small, bool new_epoch = false) {
         const auto t0 = std::chrono::steady_clock::now();
         Layer& L = layers_[(size_t) qi];
-        if (new_epoch) {
-            ++L.epoch;
-            if (L.epoch == 0) {
-                std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0);
-                L.epoch = 1;
-            }
-        }
+        if (new_epoch) advance_epoch(L);
         // Pass 1: optionally fill identity for small contexts (fuse_ path), pin all resident hits, collect cold misses
-        std::vector<int> miss_blks;
-        miss_blks.reserve(256);
+        miss_blks_buf_.clear();
         // Track dedup of miss_blks using a temporary sentinel (-2) in blk_to_slot
         for (int t = 0; t < n_tok; ++t) {
             const int64_t n_kv = pos0 + t + 1;
@@ -297,33 +327,32 @@ public:
                     ++hits_;
                 } else if (s == -1) {
                     L.blk_to_slot[(size_t) b] = -2;   // mark queued
-                    miss_blks.push_back(b);
+                    miss_blks_buf_.push_back(b);
                 }
             }
         }
 
-        if (!miss_blks.empty()) {
-            std::sort(miss_blks.begin(), miss_blks.end());
-            std::vector<IoJob> flush_jobs;
-            std::vector<IoJob> read_jobs;
-            std::vector<int> zero_slots;
-            read_jobs.reserve(miss_blks.size());
-            for (int b : miss_blks) {
+        if (!miss_blks_buf_.empty()) {
+            std::sort(miss_blks_buf_.begin(), miss_blks_buf_.end());
+            flush_jobs_buf_.clear();
+            read_jobs_buf_.clear();
+            zero_slots_buf_.clear();
+            for (int b : miss_blks_buf_) {
                 L.blk_to_slot[(size_t) b] = -1;
-                const int s = alloc_slot(qi, L, b, flush_jobs);
+                const int s = alloc_slot(qi, L, b, flush_jobs_buf_);
                 L.slot_epoch[(size_t) s] = L.epoch;
                 L.slot_ref[(size_t) s] = 1;
                 L.slot_dirty[(size_t) s] = 0;
                 if (L.blk_on_disk[(size_t) b]) {
-                    read_jobs.push_back({false, qi, b, s});
+                    read_jobs_buf_.push_back({false, qi, b, s});
                 } else {
-                    zero_slots.push_back(s);
+                    zero_slots_buf_.push_back(s);
                 }
             }
-            if (!flush_jobs.empty()) run_jobs(flush_jobs);
-            for (int s : zero_slots) zero_slot(L, s);
-            if (!read_jobs.empty()) run_jobs(read_jobs, true);   // sorted miss_blks
-            misses_ += (uint64_t) read_jobs.size();
+            if (!flush_jobs_buf_.empty()) run_jobs(flush_jobs_buf_);
+            for (int s : zero_slots_buf_) zero_slot(L, s);
+            if (!read_jobs_buf_.empty()) run_jobs(read_jobs_buf_, true);   // sorted miss_blks
+            misses_ += (uint64_t) read_jobs_buf_.size();
         }
 
         // Pass 2: rewrite logical cell IDs in-place to physical hot-pool cell IDs
@@ -331,25 +360,35 @@ public:
             const int64_t n_kv = pos0 + t + 1;
             const int width = (int) std::min<int64_t>(n_kv, budget);
             int32_t* row = qids + (size_t) t * (size_t) budget;
+            int prev_b = -1, prev_s = -1;
             for (int c = 0; c < width; ++c) {
                 const int cell = row[c];
                 if (cell < 0) continue;
-                const int s = L.blk_to_slot[(size_t) (cell >> kBlkShift)];
-                row[c] = (s << kBlkShift) | (cell & (kBlk - 1));
+                const int b = cell >> kBlkShift;
+                if (b != prev_b) {
+                    prev_b = b;
+                    prev_s = L.blk_to_slot[(size_t) b];
+                }
+                row[c] = (prev_s << kBlkShift) | (cell & (kBlk - 1));
             }
         }
         resolve_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
-    // Greedily find the largest token count `ns >= 1` starting at `t0` (up to `max_ns`) whose union of unique
-    // 4-cell blocks in `qids` fits inside `max_batch_blocks()`. Guarantees zero hot-pool overflow on prefill!
-    int plan_prefill_slice(int64_t pos0, int t0, int T, const int32_t* qids, int budget) const {
-        const int cap = max_batch_blocks();
-        // Fast bitset over n_logical_blks_ (at 1M cells: 262,144 bits = 32 KB on stack/vector!)
-        std::vector<uint64_t> seen((size_t) ((n_logical_blks_ + 63) / 64), 0ULL);
+    // Greedily find the largest token count `ns >= 1` starting at `t0` (up to `max_rows` if > 0) whose union of unique
+    // 4-cell blocks in `qids` fits inside `cap_blocks` (default `max_batch_blocks()`). Guarantees zero hot-pool overflow!
+    int plan_prefill_slice(int64_t pos0, int t0, int T, const int32_t* qids, int budget,
+                           int cap_blocks = 0, int max_rows = 0) const {
+        const int cap = (cap_blocks > 0) ? std::min(cap_blocks, max_batch_blocks()) : max_batch_blocks();
+        const int t_end = (max_rows > 0) ? std::min(T, t0 + max_rows) : T;
+        // Reusable L1-resident bitset over n_logical_blks_ (16 KB at 512K, 32 KB at 1M) — single pass per row!
+        const size_t nwords = (size_t) ((n_logical_blks_ + 63) / 64);
+        if (plan_seen_.size() < nwords) plan_seen_.assign(nwords, 0ULL);
+        else std::memset(plan_seen_.data(), 0, nwords * sizeof(uint64_t));
+        uint64_t* seen = plan_seen_.data();
         int uniq = 0;
         int t = t0;
-        for (; t < T; ++t) {
+        for (; t < t_end; ++t) {
             const int64_t n_kv = pos0 + t + 1;
             const int width = (int) std::min<int64_t>(n_kv, budget);
             const int32_t* row = qids + (size_t) t * (size_t) budget;
@@ -362,22 +401,14 @@ public:
                 if (b == prev_b) continue;
                 prev_b = b;
                 const uint64_t bit = 1ULL << (b & 63);
-                if (!(seen[(size_t) (b >> 6)] & bit)) ++add;
-            }
-            if (t > t0 && uniq + add > cap) break;
-            prev_b = -1;
-            for (int c = 0; c < width; ++c) {
-                const int cell = row[c];
-                if (cell < 0) continue;
-                const int b = cell >> kBlkShift;
-                if (b == prev_b) continue;
-                prev_b = b;
-                const uint64_t bit = 1ULL << (b & 63);
-                if (!(seen[(size_t) (b >> 6)] & bit)) {
-                    seen[(size_t) (b >> 6)] |= bit;
-                    ++uniq;
+                uint64_t& w = seen[(size_t) (b >> 6)];
+                if (!(w & bit)) {
+                    w |= bit;
+                    ++add;
                 }
             }
+            if (t > t0 && uniq + add > cap) break;
+            uniq += add;
         }
         return std::max(1, t - t0);
     }
@@ -603,11 +634,13 @@ public:
         uint64_t hits, misses, evicts, flushes, read_bytes, write_bytes;
         double resolve_ms;
         uint64_t read_runs, advised_bytes, disk_block;
+        double pipe_overlap_ms;
+        uint64_t pipe_waves;
     };
 
     // Snapshot from the caller thread between batches (after run_jobs has joined).
     Stats stats() const {
-        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_, read_runs_, advised_bytes_, blk_disk_bytes_};
+        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_, read_runs_, advised_bytes_, blk_disk_bytes_, pipe_overlap_ms_, pipe_waves_};
     }
 
     void report(FILE* f) const {
@@ -620,10 +653,10 @@ public:
                      (unsigned long long) evicts_, (unsigned long long) flushes_,
                      (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
                      resolve_ms_);
-        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0)
-            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu failed=%d\n",
+        if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0)
+            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms failed=%d\n",
                          read_gap_, blk_disk_bytes_, (unsigned long long) read_runs_, (unsigned long long) misses_,
-                         (unsigned long long) advised_bytes_, (int) failed());
+                         (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_, pipe_overlap_ms_, (int) failed());
     }
 
 private:
@@ -637,9 +670,25 @@ private:
         std::vector<uint32_t> slot_epoch;
         int clock_hand = 0;
         uint32_t epoch = 1;
+        uint32_t gpu_pinned_epoch = 0;
         int used_slots = 0;
         bool evicted_any = false;
     };
+
+    void advance_epoch(Layer& L) {
+        ++L.epoch;
+        if (L.gpu_pinned_epoch && L.epoch == L.gpu_pinned_epoch) ++L.epoch;
+        if (L.epoch == 0) {
+            if (L.gpu_pinned_epoch) {
+                for (uint32_t& e : L.slot_epoch) e = (e == L.gpu_pinned_epoch) ? 1u : 0u;
+                L.gpu_pinned_epoch = 1u;
+                L.epoch = 2u;
+            } else {
+                std::fill(L.slot_epoch.begin(), L.slot_epoch.end(), 0u);
+                L.epoch = 1u;
+            }
+        }
+    }
 
     struct IoJob {
         bool is_write;
@@ -716,7 +765,8 @@ private:
             for (int step = 0; step < n; ++step) {
                 const int s = L.clock_hand;
                 L.clock_hand = (s + 1) % n;
-                if (L.slot_epoch[(size_t) s] == L.epoch) continue;
+                const uint32_t se = L.slot_epoch[(size_t) s];
+                if (se == L.epoch || (L.gpu_pinned_epoch && se == L.gpu_pinned_epoch)) continue;
                 const int old_b = L.slot_to_blk[(size_t) s];
                 if (!allow_sinks && old_b >= 0 && old_b < kSinkBlks) continue;
                 if (pass < sweeps && L.slot_ref[(size_t) s]) {
@@ -820,11 +870,10 @@ private:
                 return a.blk < b.blk;
             });
         }
-        std::vector<IoRun> runs;
-        runs.reserve(jobs.size());
+        runs_buf_.clear();
         for (const auto& j : jobs) {
-            if (!runs.empty()) {
-                IoRun& prev = runs.back();
+            if (!runs_buf_.empty()) {
+                IoRun& prev = runs_buf_.back();
                 const int new_span = j.blk - prev.blk0 + 1;
                 const int gap = j.blk - (prev.blk0 + prev.span);
                 // Auto: bridge at most two pages, only when the resulting
@@ -850,36 +899,48 @@ private:
             nr.count = 1;
             nr.blk_off[0] = 0;
             nr.slots[0] = j.slot;
-            runs.push_back(nr);
+            runs_buf_.push_back(nr);
         }
-        if (!jobs.front().is_write) read_runs_ += runs.size();
-        if (runs.size() <= 2) {
+        if (!jobs.front().is_write) read_runs_ += runs_buf_.size();
+        if (runs_buf_.size() <= 2) {
             thread_local std::vector<uint8_t> tbuf;
-            for (const auto& r : runs) exec_run(r, tbuf);
+            for (const auto& r : runs_buf_) exec_run(r, tbuf);
             return;
         }
+        const int wake = std::min(n_workers_, (int) runs_buf_.size() - 1);
         {
             std::lock_guard<std::mutex> lk_d(done_mu_);
             workers_done_ = 0;
         }
         {
             std::lock_guard<std::mutex> lk(io_mu_);
-            cur_runs_ = &runs;
+            cur_runs_ = &runs_buf_;
             next_job_.store(0, std::memory_order_relaxed);
-            total_jobs_ = runs.size();
+            total_jobs_ = runs_buf_.size();
+            claimed_workers_ = 0;
+            target_workers_ = wake;
             ++job_gen_;
         }
-        io_cv_.notify_all();
+        if (wake >= n_workers_) io_cv_.notify_all();
+        else for (int i = 0; i < wake; ++i) io_cv_.notify_one();
         // Calling thread participates too!
         thread_local std::vector<uint8_t> tbuf;
         for (;;) {
             const size_t idx = next_job_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= total_jobs_) break;
-            exec_run(runs[idx], tbuf);
+            exec_run(runs_buf_[idx], tbuf);
         }
+        // Close the gate so slow un-woken workers never stall small decode batches;
+        // wait ONLY for workers that actually claimed this generation.
+        int need = 0;
         {
+            std::lock_guard<std::mutex> lk(io_mu_);
+            need = claimed_workers_;
+            target_workers_ = need;
+        }
+        if (need > 0) {
             std::unique_lock<std::mutex> lk(done_mu_);
-            done_cv_.wait(lk, [this] { return workers_done_ >= n_workers_; });
+            done_cv_.wait(lk, [&] { return workers_done_ >= need; });
         }
         cur_runs_ = nullptr;
     }
@@ -892,9 +953,10 @@ private:
             size_t tot = 0;
             {
                 std::unique_lock<std::mutex> lk(io_mu_);
-                io_cv_.wait(lk, [&] { return stop_ || job_gen_ != seen_gen; });
+                io_cv_.wait(lk, [&] { return stop_ || (job_gen_ != seen_gen && claimed_workers_ < target_workers_); });
                 if (stop_) return;
                 seen_gen = job_gen_;
+                ++claimed_workers_;
                 runs = cur_runs_;
                 tot = total_jobs_;
             }
@@ -903,18 +965,18 @@ private:
                 if (idx >= tot) break;
                 exec_run((*runs)[idx], tbuf);
             }
-            bool last = false;
             {
                 std::lock_guard<std::mutex> lk(done_mu_);
-                last = (++workers_done_ >= n_workers_);
+                ++workers_done_;
             }
-            if (last) done_cv_.notify_one();
+            done_cv_.notify_one();
         }
     }
 
     static constexpr uint8_t kMaxCredit = 3;
     std::atomic<bool> io_failed_{false};
     int read_gap_ = kMaxReadGap;
+    int pipe_rows_ = 0;
     bool advise_ = false;
     uint64_t read_runs_ = 0, advised_bytes_ = 0;
     bool reuse_ = false;
@@ -928,6 +990,11 @@ private:
     size_t len_k_ = 0, len_v_ = 0, len_sc_ = 0;
     size_t raw_blk_bytes_ = 0, blk_disk_bytes_ = 0;
     std::vector<Layer> layers_;
+    mutable std::vector<uint64_t> plan_seen_;
+    std::vector<int> miss_blks_buf_;
+    std::vector<IoJob> flush_jobs_buf_, read_jobs_buf_;
+    std::vector<int> zero_slots_buf_;
+    std::vector<IoRun> runs_buf_;
 
     std::vector<std::thread> io_threads_;
     int n_workers_ = 0;
@@ -938,11 +1005,15 @@ private:
     const std::vector<IoRun>* cur_runs_ = nullptr;
     size_t total_jobs_ = 0;
     std::atomic<size_t> next_job_{0};
+    int target_workers_ = 0;
+    int claimed_workers_ = 0;
     int workers_done_ = 0;
 
     uint64_t hits_ = 0, misses_ = 0, evicts_ = 0;
     std::atomic<uint64_t> flushes_{0}, read_bytes_{0}, write_bytes_{0};
     double resolve_ms_ = 0.0;
+    double pipe_overlap_ms_ = 0.0;
+    uint64_t pipe_waves_ = 0;
 };
 
 }  // namespace strata::metal_engine

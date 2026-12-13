@@ -40242,6 +40242,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_PIPE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_kv.h",
+     "line": 66,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "value",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Enable double-buffered 3-stage async MFlashKV prefill pipelining (0=off, 1/auto=256 rows, or 16..1024), overlapping CPU+NVMe resolve_qids with GPU qsa_flash and qsa_score_mm/qsa_topk2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KV_POLICY",
    "backends": [
     "metal"

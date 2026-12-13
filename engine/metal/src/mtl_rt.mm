@@ -241,6 +241,7 @@ void Context::enable_residency_set() {
         [rs commit];
         [rs requestResidency];
         [impl_->q addResidencySet:rs];
+        if (impl_->q2 != nil) [impl_->q2 addResidencySet:rs];
         impl_->residency_set = rs;
         impl_->residency_dirty = false;
     }
@@ -693,8 +694,15 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
 
 void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     seg_tm_.n_dis_plain += ds.size();
+    impl_->commit_residency_if_dirty();
     @autoreleasepool {
-        if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
+        if (impl_->q2 == nil) {
+            impl_->q2 = [impl_->dev newCommandQueue];
+            if (@available(macOS 15.0, *)) {
+                if (impl_->residency_set != nil)
+                    [impl_->q2 addResidencySet:(id<MTLResidencySet>)impl_->residency_set];
+            }
+        }
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         for (size_t i = 0; i < ds.size(); ++i) {
@@ -958,6 +966,7 @@ Context::~Context() {
         if (impl_->residency_set != nil) {
             id<MTLResidencySet> rs = (id<MTLResidencySet>)impl_->residency_set;
             [impl_->q removeResidencySet:rs];
+            if (impl_->q2 != nil) [impl_->q2 removeResidencySet:rs];
             [rs endResidency];
             impl_->residency_set = nil;
         }
