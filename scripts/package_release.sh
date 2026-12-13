@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${1:-v0.1.0}"
+VERSION="${1:-v0.2.0}"
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-q4-metal}"
 VISION_BIN="${VISION_BIN:-$REPO_ROOT/build-vision/bin/strata-vision}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
@@ -27,6 +27,15 @@ if [[ -d "$REPO_ROOT/bench/results" ]]; then
   cp -R "$REPO_ROOT/bench/results" "$STAGE_DIR/$PKG_NAME/bench/results"
 fi
 cp -p "$REPO_ROOT/scripts/verify_metal.sh" "$STAGE_DIR/$PKG_NAME/scripts/"
+if [[ -f "$REPO_ROOT/scripts/build_ace_table.py" ]]; then
+  cp -p "$REPO_ROOT/scripts/build_ace_table.py" "$STAGE_DIR/$PKG_NAME/scripts/"
+fi
+if [[ -d "$REPO_ROOT/macos_menubar" ]]; then
+  mkdir -p "$STAGE_DIR/$PKG_NAME/macos_menubar"
+  for f in StrataBar.swift build.sh README.md; do
+    [[ -f "$REPO_ROOT/macos_menubar/$f" ]] && cp -p "$REPO_ROOT/macos_menubar/$f" "$STAGE_DIR/$PKG_NAME/macos_menubar/"
+  done
+fi
 
 # Ensure no stray Python caches or local junk sneak into the release archive
 find "$STAGE_DIR/$PKG_NAME" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
