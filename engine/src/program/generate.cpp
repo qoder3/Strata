@@ -23744,7 +23744,13 @@ int main(int argc, char** argv) {
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                        static const float sfx_ovr_conf = [] {
+                            const char* e = std::getenv("STRATA_SUFFIX_OVERRIDE_CONF");
+                            return (e && *e) ? std::max(0.0f, std::min(1.0f, (float) std::atof(e))) : 0.0f;
+                        }();
+                        const bool low_conf_sfx = req_df2 && sfx_ovr_conf > 0.0f && sfx_match >= 4 && k >= 3 &&
+                                                  !dprob.empty() && dprob[0] < sfx_ovr_conf;
+                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0] || low_conf_sfx)) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
@@ -26189,7 +26195,13 @@ int main(int argc, char** argv) {
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                static const float sfx_ovr_conf = [] {
+                    const char* e = std::getenv("STRATA_SUFFIX_OVERRIDE_CONF");
+                    return (e && *e) ? std::max(0.0f, std::min(1.0f, (float) std::atof(e))) : 0.0f;
+                }();
+                const bool low_conf_sfx = spec_uses_df2 && sfx_ovr_conf > 0.0f && sfx_match >= 4 && k >= 3 &&
+                                          !dprob.empty() && dprob[0] < sfx_ovr_conf;
+                if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0] || low_conf_sfx)) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
                         ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }

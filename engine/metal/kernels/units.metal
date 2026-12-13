@@ -665,6 +665,19 @@ template <> struct X16<T_Q8_0> {
         X16<T_IQ4_XS>::load(xp, s16, u, xs, xsum);
     }
 };
+template <> struct Dec16<T_BF16> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
+        device const ushort* p = (device const ushort*)(row + u * 32);
+        for (int j = 0; j < 16; ++j) q[j] = half(as_type<float>(uint(p[j]) << 16));
+        sc = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_BF16> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        load16h(xp + 16 * u, xs);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
 // 4 signed grid bytes directly to half (ctab fallback) or 1-load + 1-XOR from pre-unpacked TG half4 LUT
 static inline void put_signed4h(thread half* q, uint g, uint s) {
     const uchar4 v = as_type<uchar4>(g);

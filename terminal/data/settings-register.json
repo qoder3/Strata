@@ -38947,6 +38947,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_CUT_SKIP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1903,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Pre-signal Split-MoE Cut 2 immediately inside Cut 1 whenever a layer has zero pending expert SSD misses, eliminating GPU-CPU sync stalls on 0-miss layers. Set to 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CVEC_TAP",
    "backends": [
     "metal"
@@ -40857,6 +40890,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LOOP_CD_RAMP_AT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 492,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Start progressively ramping thinking-only LoopCD omega after N thinking tokens in a turn to break pathological multi-thousand-token reasoning loops (0 = off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_CD_RAMP_MAX",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 494,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Target ceiling omega for progressive LoopCD ramp when STRATA_METAL_LOOP_CD_RAMP_AT > 0 (clamped to [0, 0.5]).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LOOP_DIAG",
    "reads": [
     {
@@ -41186,6 +41285,39 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "Select cross-pass QSA sharing. Mode 1 shares the first pass and mode 2 shares the second pass with the third.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_THINK_T2_AT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 487,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "Cleanly demote Looped v4 from T=3 to T=2 after N thinking tokens in a turn when SHARE_GDN=1 and SHARE_QSA=1 (zero state drift, +28% faster long thinking). 0 = off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42541,6 +42673,39 @@
    "note": "Retired in 0.2.13 (cleanup 4.5, batch A): code removed, the setting is no longer read. Evidence: [checked] Fused router_route dispatch: no faster (T2 GPU 13.035 vs 13.027 ms) and 0.3-0.5% slower end to end on the M5 Max (metal/src/engine/window.cpp:462-465 comment); docs/MAC.md:262 lists it as 'measured no faster' and wrong on an M1 Max (stale routing logits). Not set by launch code.",
    "retire_after": "",
    "retired_in": "0.2.13"
+  },
+  {
+   "name": "STRATA_METAL_ROUTER_BF16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1905,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "auto",
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Narrow F32 ffn_gate_inp router weights to BF16 at load when STRATA_METAL_F16=1 (100.000% top-10 agreement, 2x less router memory bandwidth + gemv16 path). Set to 0 to keep F32.",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_METAL_SAMPLE_STATS",
@@ -68963,6 +69128,45 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] #6011: every stage of a layer split sees STOP (the later stages get the first stage's should_stop); on by default, 0 turns it back to the first stage only. Internal: users never set it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SUFFIX_OVERRIDE_CONF",
+   "backends": [
+    "shared"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23748,
+     "backend": "shared",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26199,
+     "backend": "shared",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "core/spec",
+   "note": "When DFlash2 top-1 confidence is below this threshold and SuffixDrafter finds an exact >=4-token match with >=3 continuation tokens, let DraftPolicy evaluate the suffix proposal without requiring first-token agreement with DFlash2. 0 = off.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -110,6 +110,11 @@ struct Window::LoopA {
     bool dyn_t2_demoted = false;
     double dyn_t2_ema_cos = 0.0;
     int64_t dyn_t2_wins_total = 0, dyn_t2_wins_demoted = 0, dyn_t2_last_pos = -1;
+    // Lever 4: mid-<think> budget demotion T=3 -> T=2 (safe when SHARE_GDN=1 & SHARE_QSA=1) + progressive LoopCD ramp
+    int64_t think_t2_at = 0;       // STRATA_METAL_LOOP_THINK_T2_AT=N (0 = off)
+    int64_t think_t2_wins = 0;
+    int64_t cd_ramp_at = 0;        // STRATA_METAL_LOOP_CD_RAMP_AT=N (0 = off)
+    float cd_ramp_max = 0.0f;      // STRATA_METAL_LOOP_CD_RAMP_MAX=W (0 = off)
     // STRATA_METAL_LOOP_DIAG=1 (opt-in Looped v4 X-Ray telemetry; zero allocation/overhead when off)
     bool diag = false;
     mtl::Buffer m2_diag, diag_ids, diag_wts;
@@ -479,6 +484,19 @@ bool Window::loop_open(std::string& err) {
         std::fprintf(stderr, "strata metal: Dynamic T=3->T=2 Oscillation Demotion ON (ema_cos < %.3f, probe every %d wins)\n",
                      lp_->dyn_t2_thresh, lp_->dyn_t2_probe);
     }
+    if (const char* et2 = std::getenv("STRATA_METAL_LOOP_THINK_T2_AT"); et2 && *et2 && std::atoi(et2) > 0) {
+        lp_->think_t2_at = (int64_t) std::atoi(et2);
+        std::fprintf(stderr, "strata metal: Mid-Think T=3->T=2 Demotion ON (after %lld think toks, requires SHARE_GDN=1 & SHARE_QSA=1)\n",
+                     (long long) lp_->think_t2_at);
+    }
+    if (const char* ecr = std::getenv("STRATA_METAL_LOOP_CD_RAMP_AT"); ecr && *ecr && std::atoi(ecr) > 0) {
+        lp_->cd_ramp_at = (int64_t) std::atoi(ecr);
+        if (const char* ecm = std::getenv("STRATA_METAL_LOOP_CD_RAMP_MAX"); ecm && *ecm)
+            lp_->cd_ramp_max = std::max(0.0f, std::min(0.5f, (float) std::atof(ecm)));
+        if (lp_->cd_ramp_max <= 0.0f) lp_->cd_ramp_max = std::min(0.35f, std::max(0.25f, req_cd_omega_ * 1.8f));
+        std::fprintf(stderr, "strata metal: Progressive Anti-Loop LoopCD Ramp ON (after %lld think toks: %.3f -> %.3f)\n",
+                     (long long) lp_->cd_ramp_at, req_cd_omega_, lp_->cd_ramp_max);
+    }
     if (loop_cd_active(lp_->T) || lp_->diag || lp_->rld_mode > 0 || lp_->dyn_t2_on) loop_ensure_m0(MAXT);
     if (lp_->diag || lp_->dyn_t2_on) lp_->m2_diag = cx_->alloc((size_t) MAXT * HC * N * 4);
     if (lp_->diag) {
@@ -644,7 +662,7 @@ bool Window::loop_core_info(int& lo, int& hi, int& passes) const {
     return true;
 }
 
-void Window::loop_cd_fill(int Tn) {
+void Window::loop_cd_fill(int Tn, int64_t pos0) {
     if (!lp_ || lp_->dual) return;
     if (req_cd_omega_ == 0.0f && lp_->rld_mode == 0) return;
     loop_ensure_rows(Tn);
@@ -660,7 +678,20 @@ void Window::loop_cd_fill(int Tn) {
         return;
     }
     const float* tf = think_flag_.as<float>();
-    for (int t = 0; t < Tn; ++t) out[t] = tf[t] > 0.5f ? req_cd_omega_ : 0.0f;
+    const bool do_ramp = pos0 >= 0 && lp_->cd_ramp_at > 0 && lp_->cd_ramp_max > req_cd_omega_;
+    const int64_t base_age = do_ramp ? think_age_at(pos0) : 0;
+    for (int t = 0; t < Tn; ++t) {
+        if (tf[t] <= 0.5f) { out[t] = 0.0f; continue; }
+        float w = req_cd_omega_;
+        if (do_ramp) {
+            const int64_t age = base_age + t;
+            if (age > lp_->cd_ramp_at) {
+                const float frac = std::min(1.0f, (float) (age - lp_->cd_ramp_at) / 1000.0f);
+                w = req_cd_omega_ + frac * (lp_->cd_ramp_max - req_cd_omega_);
+            }
+        }
+        out[t] = w;
+    }
 }
 
 void Window::loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok, int eff_T) {
@@ -1161,8 +1192,15 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
 }
 
 bool Window::loop_dyn_t2_want(int64_t pos0) {
-    if (!lp_ || !lp_->dyn_t2_on) return false;
+    if (!lp_) return false;
     LoopA& L = *lp_;
+    if (L.think_t2_at > 0 && loop_share_gdn_ == 1 && loop_share_qsa_ == 1 && think_age_at(pos0) >= L.think_t2_at) {
+        ++L.dyn_t2_wins_total;
+        ++L.dyn_t2_wins_demoted;
+        ++L.think_t2_wins;
+        return true;
+    }
+    if (!L.dyn_t2_on) return false;
     if (pos0 <= L.dyn_t2_last_pos) {   // rewind / new prompt resets controller cleanly
         L.dyn_t2_t3_seen = 0;
         L.dyn_t2_since_probe = 0;
@@ -1216,11 +1254,11 @@ void Window::loop_dyn_t2_update(int Tn, int64_t) {
 }
 
 void Window::loop_dyn_t2_report(FILE* f) const {
-    if (!lp_ || !lp_->dyn_t2_on || lp_->dyn_t2_wins_total <= 0) return;
-    std::fprintf(f, "stream dyn-T2           demoted %lld / %lld thinking windows (%.1f%%, ema_cos=%.4f, thresh=%.3f)\n",
+    if (!lp_ || (!lp_->dyn_t2_on && lp_->think_t2_at <= 0) || lp_->dyn_t2_wins_total <= 0) return;
+    std::fprintf(f, "stream dyn-T2           demoted %lld / %lld thinking windows (%.1f%%, mid_think=%lld, ema_cos=%.4f, thresh=%.3f)\n",
                  (long long) lp_->dyn_t2_wins_demoted, (long long) lp_->dyn_t2_wins_total,
                  100.0 * (double) lp_->dyn_t2_wins_demoted / (double) lp_->dyn_t2_wins_total,
-                 lp_->dyn_t2_ema_cos, lp_->dyn_t2_thresh);
+                 (long long) lp_->think_t2_wins, lp_->dyn_t2_ema_cos, lp_->dyn_t2_thresh);
 }
 
 bool Window::loop_diag_active() const { return lp_ != nullptr && lp_->diag; }

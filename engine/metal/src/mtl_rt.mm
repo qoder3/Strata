@@ -1069,6 +1069,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             const double spin = (now_s() - t_spin0) * 1e3;
             seg_tm_.spin_ms += spin;
             const double t_cut0 = now_s();
+            seg_skip_next_ = false;
             if (fill == 1) fill_->want.fetch_add(1, std::memory_order_release);
             at_cut(user, (int) s);
             if (fill == 1) fill_->want.fetch_sub(1, std::memory_order_release);
@@ -1082,7 +1083,14 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
                 seg_tm_.cut_at[k] += cut;
                 ++seg_tm_.n_at[k];
             }
-            ev_cpu.signaledValue = want;
+            if (seg_skip_next_ && s + 1 < cuts.size()) {
+                seg_skip_next_ = false;
+                ev_cpu.signaledValue = want + 1;
+                ++s;
+                ++seg_tm_.n_cut_skipped;
+            } else {
+                ev_cpu.signaledValue = want;
+            }
         }
         impl_->ev_v = base + cuts.size();
         const double t_wait0 = now_s();

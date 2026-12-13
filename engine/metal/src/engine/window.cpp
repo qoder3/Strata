@@ -193,7 +193,7 @@ bool f16_auto_for(const std::string& path, bool streaming) {
 // the half plane a format reads: 0 raw, 1 x * 4^-(i % 4), 2 x * 2^-8 at odd i; -1 no fp16 decode
 int x16_kind(int ty) {
     switch (ty) {
-        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::NVFP4: return 0;
+        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::NVFP4: case ref::BF16: return 0;
         case ref::Q2_0: return 1;
         case ref::Q2_K: case ref::Q3_K: case ref::Q4_K: case ref::Q5_K: case ref::Q6_K: return 2;
         default: return -1;
@@ -452,7 +452,7 @@ private:
     void loop_shrink_rows();
     int loop_next_layer(int l) const;
     bool loop_core_info(int& lo, int& hi, int& passes) const;
-    void loop_cd_fill(int Tn);
+    void loop_cd_fill(int Tn, int64_t pos0 = -1);
     void loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok, int eff_T);
     int loop_eff_T() const;
     bool loop_dyn_t2_want(int64_t pos0);
@@ -707,6 +707,9 @@ private:
     int loop_ace_min_k_ = 4;               // STRATA_METAL_LOOP_ACE_MIN_K=k (default 4)
     uint64_t ace_skipped_ = 0, ace_total_ = 0;
     mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
+    mtl::Buffer router_bf16_buf_;          // STRATA_METAL_ROUTER_BF16: narrowed BF16 copy of F32 blk.*.ffn_gate_inp (100% top-10 parity, 2x less BW)
+    std::vector<gguf::Tensor> router_bf16_t_;
+    bool cut_skip_ = true;                 // STRATA_METAL_CUT_SKIP: pre-signal Cut 2 on 0-miss Split-MoE layers (zero GPU stall)
     std::vector<uint8_t> emask_host_;
     std::string reap_path_;
     std::vector<int>* cuts_ = nullptr;
@@ -747,6 +750,9 @@ public:
                          (unsigned long long) ace_skipped_, (unsigned long long) ace_total_,
                          100.0 * (double) ace_skipped_ / (double) ace_total_,
                          loop_ace_k_, loop_ace_tau_, loop_ace_min_pass_, ace_scores_.empty() ? "uniform" : "loaded");
+        if (cx_ && cx_->seg_timing().n_cut_skipped > 0)
+            std::fprintf(f, "stream cut-skip         %llu zero-miss Cut-2 syncs bypassed\n",
+                         (unsigned long long) cx_->seg_timing().n_cut_skipped);
         loop_dyn_t2_report(f);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
@@ -1070,6 +1076,13 @@ public:
                 for (int k = 0; k < K; ++k)
                     if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_kept_k[t]];
         }
+        // Zero-miss Cut-2 bypass: when no expert is pending SSD I/O, finish_layer() is non-blocking, so complete it
+        // immediately and pre-signal ev_cpu past Cut 2 so the GPU never stalls between resident and empty pending MoE.
+        if (cut_skip_ && nb == 0 && !st_->has_pending() &&
+            run_cut_role_ && (size_t) s + 1 < run_cut_role_->size() && (*run_cut_role_)[(size_t) s + 1] == 2) {
+            st_->finish_layer();
+            cx_->seg_skip_next();
+        }
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -1136,6 +1149,13 @@ private:
             if (pos0 + t >= 0 && (size_t) (pos0 + t) < think_after_.size())
                 think_after_[(size_t) (pos0 + t)] = st ? 1 : 0;
         }
+    }
+    int64_t think_age_at(int64_t pos) const {
+        if (pos <= 0 || think_after_.empty()) return 0;
+        int64_t p = std::min<int64_t>(pos - 1, (int64_t) think_after_.size() - 1);
+        int64_t age = 0;
+        while (p >= 0 && think_after_[(size_t) p] != 0) { --p; ++age; }
+        return age;
     }
     void cvec_dispatch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& R, const mtl::Buffer& bo,
                        const mtl::Buffer& inj, int l, int ntok, bool write, bool allow_tap = false);
@@ -1879,6 +1899,48 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     ple_hist_.assign((size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM, 0.0f);
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
+    {
+        const char* ecs = std::getenv("STRATA_METAL_CUT_SKIP");
+        cut_skip_ = !(ecs && std::strcmp(ecs, "0") == 0);
+        const char* erb = std::getenv("STRATA_METAL_ROUTER_BF16");
+        const int rmode = (erb && *erb) ? (std::strcmp(erb, "0") == 0 ? 0 : 1) : -1;
+        const bool want_rbf16 = (rmode == 1) || (rmode < 0 && f16_enc_);
+        if (want_rbf16) {
+            size_t tot_bytes = 0;
+            router_bf16_t_.assign((size_t) G_NL, gguf::Tensor{});
+            for (int l = 0; l < G_NL; ++l) {
+                const gguf::Tensor* rt = f_.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                if (!rt || rt->type != ref::F32 || rt->shape.size() < 2) continue;
+                const size_t ne = (size_t) rt->shape[0] * (size_t) rt->shape[1];
+                if (ne == 0 || rt->bytes < ne * 4) continue;
+                gguf::Tensor nt = *rt;
+                nt.type = ref::BF16;
+                nt.offset = tot_bytes;
+                nt.bytes = ne * 2;
+                router_bf16_t_[(size_t) l] = nt;
+                tot_bytes = (tot_bytes + nt.bytes + 255u) & ~size_t(255u);
+            }
+            if (tot_bytes > 0) {
+                router_bf16_buf_ = cx_->alloc((tot_bytes + 4095u) & ~size_t(4095u));
+                uint8_t* base = static_cast<uint8_t*>(router_bf16_buf_.ptr);
+                const uint8_t* wbase = static_cast<const uint8_t*>(W_.ptr);
+                for (int l = 0; l < G_NL; ++l) {
+                    const gguf::Tensor& nt = router_bf16_t_[(size_t) l];
+                    if (nt.bytes == 0) continue;
+                    const gguf::Tensor& orig = T("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
+                    const size_t ne = nt.bytes / 2;
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(wbase + orig.offset);
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(base + nt.offset);
+                    for (size_t i = 0; i < ne; ++i) {
+                        const uint32_t u = src[i];
+                        dst[i] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                    }
+                }
+                std::fprintf(stderr, "strata metal: router F32->BF16 narrowed (%.1f MiB, 2x less router BW)\n",
+                             (double) tot_bytes / (1024.0 * 1024.0));
+            }
+        }
+    }
     std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, KV %s%s%s, PLE %s, cx_alloc=%.2f GiB, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
                  f_.file_bytes / 1e9, MAXC, kv_k4_ ? "k4v4-fwht" : kv_v4_ ? "k8v4" : "int8",
@@ -1913,13 +1975,18 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
             if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
             else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
         } else if (ty == ref::IQ4_XS) {
-            if (n_in <= 2560 && n_out >= 8192) { L = ntok >= 3 ? 2 : 16; Rr = 2; S = 4; K = 1; }
+            if (n_in <= 2560 && n_out >= 8192) {
+                if (ntok >= 5) { L = 1; Rr = 1; S = 4; K = 1; }
+                else if (ntok >= 3) { L = 32; Rr = 2; S = 4; K = 1; }
+                else { L = 16; Rr = 2; S = 4; K = 1; }
+            }
             else if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
             else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
         } else if (ty == ref::Q6_K) {
             if (n_in <= 4096 && n_out >= 2048) { L = 16; Rr = 2; S = 4; K = 1; }
         } else if (ty == ref::Q8_0) {
             if (n_in == 512 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
+            else if (n_in == 2048 && n_out == 512) { L = 32; Rr = 2; S = 4; K = 1; }
         }
     }
     {
@@ -2250,20 +2317,22 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
     act_rot(ds, XF_, N, ntok);
-    const gguf::Tensor& trt = T(b + "ffn_gate_inp.weight");
-    gemv(ds, trt, XF_, logits_, 512, ntok);
+    auto router_gemv = [&](int rl, const mtl::Buffer& dst_b, size_t dst_off) {
+        const bool use_r16 = router_bf16_buf_.handle && (size_t) rl < router_bf16_t_.size() && router_bf16_t_[(size_t) rl].bytes > 0;
+        const gguf::Tensor& rt = use_r16 ? router_bf16_t_[(size_t) rl] : T("blk." + std::to_string(rl) + ".ffn_gate_inp.weight");
+        gemv(ds, rt, XF_, dst_b, 512, ntok, dst_off, use_r16 ? &router_bf16_buf_ : nullptr);
+    };
+    router_gemv(l, logits_, 0);
     nb_ = true;
     if (loop_has(l, kMoeGate)) loop_lora(ds, l, kMoeGate, XF_.b, N, logits_, 0, 512, ntok);   // before the top-k reads the logits
     if (stream_ && st_pred_) {   // the next layer's routing guessed from this layer's FFN input
         const int nl_pred = loop_next_layer(l);
         if (nl_pred >= 0 && nl_pred < G_NL) {
             nb_ = true;   // beside the router GEMV
-            gemv(ds, T("blk." + std::to_string(nl_pred) + ".ffn_gate_inp.weight"), XF_, predL_, 512, ntok,
-                 (size_t) l * MAXT * 512 * 4);
+            router_gemv(nl_pred, predL_, (size_t) l * MAXT * 512 * 4);
             if (predL2_.ptr && !lp_ && l + 2 < G_NL) {
                 nb_ = true;
-                gemv(ds, T("blk." + std::to_string(l + 2) + ".ffn_gate_inp.weight"), XF_, predL2_, 512, ntok,
-                     (size_t) l * MAXT * 512 * 4);
+                router_gemv(l + 2, predL2_, (size_t) l * MAXT * 512 * 4);
             }
             nb_ = true;
         }
@@ -2675,7 +2744,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     dyn_t2_active_ = dyn_t2_now;
     const int eff_passes = loop_eff_T();
     const bool cd_active = !rows_ && loop_cd_active(eff_passes);
-    if (cd_active) loop_cd_fill(Tn);
+    if (cd_active) loop_cd_fill(Tn, is_decode ? pos0 : -1);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");

@@ -95,6 +95,7 @@ public:
     // finish_layer(), so a caller that does not split is unchanged.
     void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr, int next_l = -1);
     void finish_layer();
+    bool has_pending() const { return !pend_wait_.empty(); }
     bool pending(int l, int e) const;
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
     uint32_t slot_code_of(int l, int e) const {

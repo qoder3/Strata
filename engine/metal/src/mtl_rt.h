@@ -232,11 +232,14 @@ public:
     static constexpr int kMaxCuts = 64;
     struct SegTiming {
         double encode_ms = 0, spin_ms = 0, cut_ms = 0, commit_ms = 0, wait_ms = 0, gpu_ms = 0;
-        uint64_t n_cb = 0, n_enc = 0, n_cut = 0, n_dis = 0, n_dis_plain = 0;
+        uint64_t n_cb = 0, n_enc = 0, n_cut = 0, n_cut_skipped = 0, n_dis = 0, n_dis_plain = 0;
         double spin_at[kMaxCuts] = {};   ///< spin before cut s, summed over the calls
         double cut_at[kMaxCuts] = {};    ///< the at_cut body at cut s, summed over the calls
         uint64_t n_at[kMaxCuts] = {};    ///< how many calls reached cut s (the divisor for the two above)
     };
+    // Called from inside at_cut(s) when cut s+1 is a pure no-op (e.g., 0-miss Split-MoE Cut 2): immediately
+    // pre-signals ev_cpu to want+1 and skips spinning on cut s+1 so the GPU never stalls between cuts.
+    void seg_skip_next() { seg_skip_next_ = true; }
     const SegTiming& seg_timing() const { return seg_tm_; }
     void reset_seg_timing() { seg_tm_ = SegTiming(); reset_fill_stats(); }
     // Puts the accumulators back to `t` (a caller whose command buffer is not one of the windows being profiled -
@@ -292,6 +295,7 @@ private:
     SegTiming seg_tm_;
     int cut_period_ = 0;
     bool safe_math_locked_ = false;
+    bool seg_skip_next_ = false;
 };
 
 double now_s();                                  // monotonic wall clock (seconds)

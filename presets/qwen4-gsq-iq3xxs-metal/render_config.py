@@ -246,6 +246,9 @@ def main() -> int:
         env["STRATA_METAL_KV_SSD"] = "1"
         env["STRATA_METAL_KV_HOT_K"] = str(max(8, kv_hot_k))
         env["STRATA_METAL_KV_SSD_CACHE"] = "1"
+        env["STRATA_METAL_KV_PACKED"] = "1"
+        env["STRATA_METAL_KV_READ_GAP"] = "6"
+        env["STRATA_METAL_KV_PIPE"] = "1"
     if profile.is_file() or args.profile:
         env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)
     if loop_passes > 1 and not args.no_adaptive:
