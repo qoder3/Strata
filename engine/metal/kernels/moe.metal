@@ -506,7 +506,9 @@ static inline void gu_body16(device const uchar* g0, device const uchar* u0, dev
             const float hv = gv / (1.0f + exp(-gv)) * uv;
             if (li == 0) {
                 h[(c + t) * int(a.n_ff) + row0 + r] = hv;
-                h16[(c + t) * int(a.n_ff) + row0 + r] = half(hv);
+                // Exact 2^-6 prescale (zero mantissa loss) so massive SwiGLU activations (|hv| > 1000..40000)
+                // never overflow half(hv) or q*xs (|q| <= 27) inside unit_combine16 of moe_down16.
+                h16[(c + t) * int(a.n_ff) + row0 + r] = half(clamp(hv * 0.015625f, -65000.0f, 65000.0f));
             }
         }
 }
@@ -574,7 +576,7 @@ static inline void dn_body16(device const uchar* d0, device const half* h16, dev
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) {
             const float v = lane_sum<LPR>(ac[r][t]);
-            if (li == 0) ye[(c + t) * int(a.n_embd) + row0 + r] = as_type<float>(plan[P_EW + c + t]) * v;
+            if (li == 0) ye[(c + t) * int(a.n_embd) + row0 + r] = (64.0f * as_type<float>(plan[P_EW + c + t])) * v;
         }
 }
 

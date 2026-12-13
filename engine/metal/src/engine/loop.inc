@@ -98,6 +98,18 @@ struct Window::LoopA {
     // cd_omega (per-token LoopCD weight), and the entry's normed rows
     int rows_cap = 0;
     mtl::Buffer anchor, mprev, m0, cd_omega, ns, na, rms, rms_ns, rms_d, tmp;
+    mtl::Buffer gdn_save_st, gdn_save_hist, gdn_tmp_st, gdn_tmp_hist;   // prompt-only scratch for STRATA_METAL_LOOP_SHARE_GDN
+    // Track 2B (RLD Cosine-Gated LoopCD / Update Damping) & Track 2C (Oscillation-Triggered Dynamic T=3 -> T=2)
+    float rld_lambda = 0.0f;
+    uint32_t rld_mode = 0;      // 0: off, 1: hard cos-gate + damp, 2: smooth cos-gate + damp, 3: full LoopCD + damp
+    bool dyn_t2_on = false;
+    float dyn_t2_thresh = -0.14f;
+    int dyn_t2_probe = 8;
+    int dyn_t2_t3_seen = 0;
+    int dyn_t2_since_probe = 0;
+    bool dyn_t2_demoted = false;
+    double dyn_t2_ema_cos = 0.0;
+    int64_t dyn_t2_wins_total = 0, dyn_t2_wins_demoted = 0, dyn_t2_last_pos = -1;
     // STRATA_METAL_LOOP_DIAG=1 (opt-in Looped v4 X-Ray telemetry; zero allocation/overhead when off)
     bool diag = false;
     mtl::Buffer m2_diag, diag_ids, diag_wts;
@@ -451,10 +463,26 @@ bool Window::loop_open(std::string& err) {
     req_cd_thinking_ = g_loop_cd_thinking;
     loop_ensure_rows(MAXT);
     lp_->diag = std::getenv("STRATA_METAL_LOOP_DIAG") && std::atoi(std::getenv("STRATA_METAL_LOOP_DIAG")) != 0;
-    if (loop_cd_active(lp_->T) || lp_->diag) loop_ensure_m0(MAXT);
+    if (const char* erld = std::getenv("STRATA_METAL_LOOP_RLD"); erld && *erld)
+        lp_->rld_lambda = std::max(0.0f, std::min(1.0f, (float) std::atof(erld)));
+    if (const char* erlm = std::getenv("STRATA_METAL_LOOP_RLD_MODE"); erlm && *erlm)
+        lp_->rld_mode = (uint32_t) std::max(0, std::min(3, std::atoi(erlm)));
+    if (lp_->rld_lambda > 0.0f && lp_->rld_mode == 0) lp_->rld_mode = 1u;
+    if (lp_->rld_mode > 0)
+        std::fprintf(stderr, "strata metal: RLD Cosine-Gated LoopCD/Damping ON (mode=%u, lambda=%.3f)\n", lp_->rld_mode, lp_->rld_lambda);
+    if (const char* edt = std::getenv("STRATA_METAL_LOOP_DYN_T2"); edt && *edt && std::string(edt) != "0") {
+        lp_->dyn_t2_on = true;
+        lp_->dyn_t2_thresh = (float) std::atof(edt);
+        if (lp_->dyn_t2_thresh > 0.0f) lp_->dyn_t2_thresh = -lp_->dyn_t2_thresh;   // accept magnitude or negative cos
+        if (const char* edp = std::getenv("STRATA_METAL_LOOP_DYN_T2_PROBE"); edp && *edp)
+            lp_->dyn_t2_probe = std::max(2, std::min(64, std::atoi(edp)));
+        std::fprintf(stderr, "strata metal: Dynamic T=3->T=2 Oscillation Demotion ON (ema_cos < %.3f, probe every %d wins)\n",
+                     lp_->dyn_t2_thresh, lp_->dyn_t2_probe);
+    }
+    if (loop_cd_active(lp_->T) || lp_->diag || lp_->rld_mode > 0 || lp_->dyn_t2_on) loop_ensure_m0(MAXT);
+    if (lp_->diag || lp_->dyn_t2_on) lp_->m2_diag = cx_->alloc((size_t) MAXT * HC * N * 4);
     if (lp_->diag) {
         const int ncore = std::max(1, lp_->core_end - lp_->core_start);
-        lp_->m2_diag = cx_->alloc((size_t) MAXT * HC * N * 4);
         lp_->diag_ids = cx_->alloc((size_t) 3 * ncore * MAXT * TOPK * 4);
         lp_->diag_wts = cx_->alloc((size_t) 3 * ncore * MAXT * TOPK * 4);
         std::fprintf(stderr, "strata metal: STRATA_METAL_LOOP_DIAG=1 enabled (Looped v4 X-Ray, ncore=%d)\n", ncore);
@@ -467,7 +495,9 @@ int Window::loop_default_passes() const { return lp_ ? lp_->T : 1; }
 float Window::loop_default_cd_omega() const { return (lp_ && !lp_->dual) ? g_loop_cd_omega : 0.0f; }
 bool Window::loop_default_cd_thinking() const { return lp_ && !lp_->dual && g_loop_cd_thinking; }
 int Window::loop_gdn_slots_for(int passes) const {
-    return (!lp_ || passes <= 1) ? G_NGDN : G_NGDN + (std::min(passes, lp_->T) - 1) * lp_->ngc;
+    if (!lp_ || passes <= 1 || loop_share_gdn_ == 1) return G_NGDN;
+    if (loop_share_gdn_ == 2) return G_NGDN + lp_->ngc;
+    return G_NGDN + (std::min(passes, lp_->T) - 1) * lp_->ngc;
 }
 int Window::loop_qsa_slots_for(int passes) const {
     if (!lp_ || passes <= 1 || loop_share_qsa_ == 1) return G_NL / G_QI;
@@ -479,8 +509,14 @@ int Window::active_loop_passes() const {
     const int p = req_loop_passes_ > 0 ? req_loop_passes_ : lp_->T;
     return std::max(1, std::min(p, lp_->T));
 }
+int Window::loop_eff_T() const {
+    if (!lp_ || adaptive_t1_ || prefill_t1_now_) return 1;
+    const int base = active_loop_passes();
+    return (dyn_t2_active_ && base >= 3) ? 2 : base;
+}
 bool Window::loop_cd_active(int eff_passes) const {
-    return lp_ != nullptr && !lp_->dual && eff_passes >= 2 && req_cd_omega_ != 0.0f;
+    return lp_ != nullptr && !lp_->dual && eff_passes >= 2 &&
+           (req_cd_omega_ != 0.0f || (eff_passes >= 3 && lp_->rld_mode > 0));
 }
 void Window::loop_set_request(int passes, float cd_omega, bool cd_thinking) {
     if (!lp_) {
@@ -536,8 +572,29 @@ void Window::loop_ensure_rows(int rows) {
     if (had_m0 || req_cd_omega_ != 0.0f) L.m0 = cx_->alloc(rbytes);
 }
 
+void Window::loop_ensure_gdn_pscratch() {
+    if (!lp_ || loop_share_gdn_ <= 0 || lp_->ngc <= 0) return;
+    LoopA& L = *lp_;
+    if (L.gdn_save_st.handle) return;
+    L.gdn_save_st = cx_->alloc((size_t) L.ngc * GST_B);
+    L.gdn_save_hist = cx_->alloc((size_t) L.ngc * HIST_B);
+    L.gdn_tmp_st = cx_->alloc(GST_B);
+    L.gdn_tmp_hist = cx_->alloc(HIST_B);
+}
+
+void Window::loop_free_gdn_pscratch() {
+    if (!lp_) return;
+    LoopA& L = *lp_;
+    if (L.gdn_save_st.handle) { cx_->free(L.gdn_save_st); L.gdn_save_st = {}; }
+    if (L.gdn_save_hist.handle) { cx_->free(L.gdn_save_hist); L.gdn_save_hist = {}; }
+    if (L.gdn_tmp_st.handle) { cx_->free(L.gdn_tmp_st); L.gdn_tmp_st = {}; }
+    if (L.gdn_tmp_hist.handle) { cx_->free(L.gdn_tmp_hist); L.gdn_tmp_hist = {}; }
+}
+
 void Window::loop_shrink_rows() {
-    if (!lp_ || lp_->rows_cap <= MAXT) return;
+    if (!lp_) return;
+    loop_free_gdn_pscratch();
+    if (lp_->rows_cap <= MAXT) return;
     LoopA& L = *lp_;
     const bool had_m0 = L.m0.handle != nullptr;
     cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.cd_omega); cx_->free(L.ns); cx_->free(L.na);
@@ -574,7 +631,7 @@ void Window::molt_fold(std::vector<mtl::Dispatch>& ds, int slot, const mtl::Buff
 }
 
 int Window::loop_next_layer(int l) const {
-    const int eff_T = (adaptive_t1_ || prefill_t1_now_) ? 1 : active_loop_passes();
+    const int eff_T = loop_eff_T();
     if (lp_ && l == lp_->core_end - 1 && pass_ + 1 < eff_T) return lp_->core_start;
     return l + 1;
 }
@@ -588,10 +645,15 @@ bool Window::loop_core_info(int& lo, int& hi, int& passes) const {
 }
 
 void Window::loop_cd_fill(int Tn) {
-    if (!lp_ || lp_->dual || req_cd_omega_ == 0.0f) return;
+    if (!lp_ || lp_->dual) return;
+    if (req_cd_omega_ == 0.0f && lp_->rld_mode == 0) return;
     loop_ensure_rows(Tn);
     loop_ensure_m0(Tn);
     float* out = lp_->cd_omega.as<float>();
+    if (req_cd_omega_ == 0.0f) {
+        for (int t = 0; t < Tn; ++t) out[t] = 0.0f;
+        return;
+    }
     if (!req_cd_thinking_ || g_loop_cd_think_start < 0 || g_loop_cd_think_end < 0 ||
         g_loop_cd_think_start == g_loop_cd_think_end) {
         for (int t = 0; t < Tn; ++t) out[t] = req_cd_omega_;
@@ -601,12 +663,18 @@ void Window::loop_cd_fill(int Tn) {
     for (int t = 0; t < Tn; ++t) out[t] = tf[t] > 0.5f ? req_cd_omega_ : 0.0f;
 }
 
-void Window::loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok) {
+void Window::loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok, int eff_T) {
     LoopA& L = *lp_;
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
     mtl::Dispatch d;
-    d.p = P(L.lib, "loop_cd_hidden_per_tok", {}, "loop_cd_hidden_per_tok");
-    d.args = {mtl::Arg::B(Rbuf), mtl::Arg::B(L.m0), mtl::Arg::B(Rbuf), mtl::Arg::B(L.cd_omega), mtl::Arg::V(a)};
+    if (eff_T >= 3 && L.rld_mode > 0) {
+        d.p = P(L.lib, "loop_rld_cd_per_tok", {}, "loop_rld_cd_per_tok");
+        d.args = {mtl::Arg::B(Rbuf), mtl::Arg::B(L.mprev), mtl::Arg::B(L.m0), mtl::Arg::B(Rbuf),
+                  mtl::Arg::B(L.cd_omega), mtl::Arg::V(a), mtl::Arg::V(L.rld_lambda), mtl::Arg::V(L.rld_mode)};
+    } else {
+        d.p = P(L.lib, "loop_cd_hidden_per_tok", {}, "loop_cd_hidden_per_tok");
+        d.args = {mtl::Arg::B(Rbuf), mtl::Arg::B(L.m0), mtl::Arg::B(Rbuf), mtl::Arg::B(L.cd_omega), mtl::Arg::V(a)};
+    }
     d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
     nb_ = false;
     push(ds, d);
@@ -625,6 +693,7 @@ void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& 
     const bool cd = loop_cd_active(eff_T);
     loop_ensure_rows(nT);
     if (cd) loop_ensure_m0(nT);
+    if (loop_share_gdn_ > 0 && eff_T >= (loop_share_gdn_ == 1 ? 2 : 3)) loop_ensure_gdn_pscratch();
     ds.reserve(5000);
     pass_ = 0;
     for (int l = 0; l < L.core_end; ++l) {
@@ -647,7 +716,7 @@ void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& 
             materialize(l);
         }
     }
-    if (cd) loop_cd_apply(ds, Rbuf, nT);
+    if (cd) loop_cd_apply(ds, Rbuf, nT, eff_T);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) run_layer(l);
 }
@@ -655,10 +724,27 @@ void Window::loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& 
 // the GDN / QSA state index of layer l on pass pass_ (extra passes: the slots after the model's own)
 int Window::loop_gi(int l) const {
     const int base = l - l / G_QI;
-    if (!lp_ || pass_ == 0) return base;
+    if (!lp_ || pass_ == 0 || loop_share_gdn_ == 1) return base;
+    const int eff_p = (loop_share_gdn_ == 2) ? 1 : pass_;
     int r = 0;
     for (int k = lp_->core_start; k < l; ++k) r += k % G_QI != G_QI - 1;
-    return G_NGDN + (pass_ - 1) * lp_->ngc + r;
+    return G_NGDN + (eff_p - 1) * lp_->ngc + r;
+}
+int Window::loop_core_g_idx(int l) const {
+    if (!lp_ || l < lp_->core_start || l >= lp_->core_end || l % G_QI == G_QI - 1) return -1;
+    int r = 0;
+    for (int k = lp_->core_start; k < l; ++k) r += (k % G_QI != G_QI - 1);
+    return r;
+}
+bool Window::loop_gdn_readonly() const {
+    return (loop_share_gdn_ == 1 && pass_ >= 1) || (loop_share_gdn_ == 2 && pass_ >= 2);
+}
+bool Window::loop_gdn_shared_owner(int l) const {
+    if (!lp_ || loop_share_gdn_ == 0 || !lp_->core(l)) return false;
+    const int eff_T = loop_eff_T();
+    if (loop_share_gdn_ == 1) return pass_ == 0 && eff_T >= 2;
+    if (loop_share_gdn_ == 2) return pass_ == 1 && eff_T >= 3;
+    return false;
 }
 int Window::loop_qi(int l) const {
     const int base = l / G_QI;
@@ -682,7 +768,7 @@ bool Window::loop_qsa_qonly() const {
     return (loop_share_qsa_ == 1 && pass_ >= 1) || (loop_share_qsa_ == 2 && pass_ >= 2);
 }
 bool Window::loop_tap_here(int l) const {
-    const int eff_T = (adaptive_t1_ || prefill_t1_now_) ? 1 : active_loop_passes();
+    const int eff_T = loop_eff_T();
     return !lp_ || eff_T <= 1 || (lp_->core(l) ? pass_ == eff_T - 1 : pass_ == 0);
 }
 
@@ -702,6 +788,7 @@ void Window::loop_clone_pass0_state(int64_t pos0, int Tn) {
             if (l % G_QI != G_QI - 1) {
                 pass_ = 0; const int g0 = loop_gi(l);
                 pass_ = p; const int gd = loop_gi(l);
+                if (gd == g0 || (loop_share_gdn_ == 2 && p > 1)) continue;
                 std::memcpy(gst_[(size_t) gd].ptr, gst_[(size_t) g0].ptr, GST_B);
                 std::memcpy(ghist_[1 - hp_][(size_t) gd].ptr, ghist_[1 - hp_][(size_t) g0].ptr, HIST_B);
             } else {
@@ -738,12 +825,14 @@ std::vector<std::pair<int, int>> Window::gdn_slots() const {
     std::vector<std::pair<int, int>> v;
     for (int l = 0; l < G_NL; ++l)
         if (l % G_QI != G_QI - 1) v.push_back({l - l / G_QI, l});
-    if (lp_)
-        for (int p = 1; p < lp_->T; ++p) {
+    if (lp_ && loop_share_gdn_ != 1) {
+        const int max_p = (loop_share_gdn_ == 2) ? std::min(lp_->T, 2) : lp_->T;
+        for (int p = 1; p < max_p; ++p) {
             int r = 0;
             for (int l = lp_->core_start; l < lp_->core_end; ++l)
                 if (l % G_QI != G_QI - 1) v.push_back({G_NGDN + (p - 1) * lp_->ngc + r++, l});
         }
+    }
     return v;
 }
 
@@ -799,6 +888,59 @@ void Window::loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
     nb_ = false;
     push(ds, d);
     r_live_ = true;
+}
+void Window::loop_copy_f32(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, size_t src_off,
+                           const mtl::Buffer& dst, size_t dst_off, uint32_t n_floats) {
+    mtl::Dispatch d;
+    d.p = P(lp_->lib, "loop_copy", {}, "loop_copy");
+    d.args = {mtl::Arg::B(src, src_off), mtl::Arg::B(dst, dst_off), mtl::Arg::V(n_floats)};
+    d.grid[0] = (n_floats + 255) / 256; d.tg[0] = 256;
+    push(ds, d);
+}
+void Window::loop_gdn_prompt_args(std::vector<mtl::Dispatch>& ds, int l, int gi, int hp,
+                                  mtl::Arg& st_arg, mtl::Arg& h_in_arg, mtl::Arg& h_out_arg) {
+    if (!lp_ || loop_share_gdn_ <= 0 || !lp_->gdn_save_st.handle) return;
+    const int cg = loop_core_g_idx(l);
+    if (cg < 0) return;
+    if (loop_gdn_shared_owner(l)) {
+        nb_ = false;
+        loop_copy_f32(ds, gst_[(size_t) gi], 0, lp_->gdn_save_st, (size_t) cg * GST_B, (uint32_t) (GST_B / 4));
+        nb_ = true;
+        loop_copy_f32(ds, ghist_[hp][(size_t) gi], 0, lp_->gdn_save_hist, (size_t) cg * HIST_B, (uint32_t) (HIST_B / 4));
+    } else if (loop_gdn_readonly()) {
+        nb_ = false;
+        loop_copy_f32(ds, lp_->gdn_save_st, (size_t) cg * GST_B, lp_->gdn_tmp_st, 0, (uint32_t) (GST_B / 4));
+        st_arg = mtl::Arg::B(lp_->gdn_tmp_st);
+        h_in_arg = mtl::Arg::B(lp_->gdn_save_hist, (size_t) cg * HIST_B);
+        h_out_arg = mtl::Arg::B(lp_->gdn_tmp_hist);
+    }
+}
+void Window::loop_fold_shared_gdn(std::vector<mtl::Dispatch>& ds, int hp) {
+    if (!lp_ || loop_share_gdn_ <= 0) return;
+    const int saved_pass = pass_;
+    pass_ = (loop_share_gdn_ == 1) ? 0 : 1;
+    nb_ = false;
+    for (int l = lp_->core_start; l < lp_->core_end; ++l) {
+        if (l % G_QI == G_QI - 1) continue;
+        const int gi = loop_gi(l);
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4,
+                     o_z = (size_t) gi * MAXT * G_ZV * 4;
+        GdnArgs a{G_HK, G_HV, G_CONV, 1u, eps_, 0};
+        mtl::Dispatch d;
+        d.p = P(lgdn_, "gdn_step", mtl::Constants().i(2, 1), "gdn_step#1");
+        d.args = {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(qkvL_, o_qkv),
+                  mtl::Arg::B(alL_, o_ab), mtl::Arg::B(beL_, o_ab), mtl::Arg::B(zL_, o_z),
+                  mtl::Arg::B(W_, T(b + "ssm_conv1d.weight").offset), mtl::Arg::B(W_, T(b + "ssm_dt.bias").offset),
+                  mtl::Arg::B(W_, T(b + "ssm_a").offset), mtl::Arg::B(W_, T(b + "ssm_norm.weight").offset),
+                  mtl::Arg::B(ydump_), mtl::Arg::V(a), mtl::Arg::B(ghist_[1 - hp][(size_t) gi])};
+        d.grid[0] = G_HV;
+        d.tg[0] = 512;
+        push(ds, d);
+        nb_ = true;
+    }
+    nb_ = false;
+    pass_ = saved_pass;
 }
 void Window::loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok) {
     const uint32_t n = (uint32_t) ntok * HC * N;
@@ -983,7 +1125,7 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
 
 // layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, optional LoopCD-Hidden, the coda
 void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
-    const int eff_T = adaptive_t1_ ? 1 : active_loop_passes();
+    const int eff_T = loop_eff_T();
     if (!lp_ || eff_T <= 1) {
         pass_ = 0;
         for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
@@ -991,14 +1133,14 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
     }
     LoopA& L = *lp_;
     const bool cd = loop_cd_active(eff_T);
-    if (cd) loop_ensure_m0(Tn);
+    if (cd || L.diag || L.dyn_t2_on) loop_ensure_m0(Tn);
     pass_ = 0;
     for (int l = 1; l < L.core_end; ++l) {
         layer(ds, l, Tn, pos0);
         if (l == L.core_start - 1) { loop_materialize(ds, l, Tn); loop_copy(ds, R_, L.anchor, Tn); }
     }
     loop_materialize(ds, L.core_end - 1, Tn);
-    if (cd || L.diag) loop_copy(ds, R_, L.m0, Tn);
+    if (cd || L.diag || L.dyn_t2_on) loop_copy(ds, R_, L.m0, Tn);
     for (int p = 1; p < eff_T; ++p) {
         loop_copy(ds, R_, L.mprev, Tn);
         pass_ = p;
@@ -1010,10 +1152,75 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
             loop_materialize(ds, l, Tn);
         }
     }
-    if (L.diag && eff_T >= 3 && L.m2_diag.handle) loop_copy(ds, R_, L.m2_diag, Tn);
-    if (cd) loop_cd_apply(ds, R_, Tn);
+    if (Tn == 1 && !rows_ && loop_share_gdn_ > 0 && eff_T >= (loop_share_gdn_ == 1 ? 2 : 3))
+        loop_fold_shared_gdn(ds, hp_);
+    if ((L.diag || L.dyn_t2_on) && eff_T >= 3 && L.m2_diag.handle) loop_copy(ds, R_, L.m2_diag, Tn);
+    if (cd) loop_cd_apply(ds, R_, Tn, eff_T);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
+}
+
+bool Window::loop_dyn_t2_want(int64_t pos0) {
+    if (!lp_ || !lp_->dyn_t2_on) return false;
+    LoopA& L = *lp_;
+    if (pos0 <= L.dyn_t2_last_pos) {   // rewind / new prompt resets controller cleanly
+        L.dyn_t2_t3_seen = 0;
+        L.dyn_t2_since_probe = 0;
+        L.dyn_t2_demoted = false;
+        L.dyn_t2_ema_cos = 0.0;
+    }
+    L.dyn_t2_last_pos = pos0;
+    ++L.dyn_t2_wins_total;
+    if (L.dyn_t2_t3_seen < 2) return false;   // 2-window T=3 warmup
+    if (!L.dyn_t2_demoted) return false;
+    if (++L.dyn_t2_since_probe >= L.dyn_t2_probe) {
+        L.dyn_t2_since_probe = 0;
+        return false;   // periodic T=3 probe window to detect renewed convergent reasoning
+    }
+    ++L.dyn_t2_wins_demoted;
+    return true;
+}
+
+void Window::loop_dyn_t2_update(int Tn, int64_t) {
+    if (!lp_ || !lp_->dyn_t2_on || dyn_t2_active_ || adaptive_t1_) return;
+    if (loop_eff_T() < 3 || !lp_->m0.handle || !lp_->mprev.handle || !lp_->m2_diag.handle) return;
+    LoopA& L = *lp_;
+    const size_t hd = (size_t) HC * N;
+    const float* r0 = L.m0.as<float>();
+    const float* r1 = L.mprev.as<float>();
+    const float* r2 = L.m2_diag.as<float>();
+    double sum_cos = 0.0;
+    for (int t = 0; t < Tn; ++t) {
+        const float* p0 = r0 + (size_t) t * hd;
+        const float* p1 = r1 + (size_t) t * hd;
+        const float* p2 = r2 + (size_t) t * hd;
+        double d1n = 0, d2n = 0, d12 = 0;
+        for (size_t i = 0; i < hd; ++i) {
+            const double d1 = p1[i] - p0[i], d2 = p2[i] - p1[i];
+            d1n += d1 * d1; d2n += d2 * d2; d12 += d1 * d2;
+        }
+        sum_cos += d12 / std::sqrt(std::max(d1n * d2n, 1e-12));
+    }
+    const double mean_cos = sum_cos / std::max(1, Tn);
+    if (L.dyn_t2_t3_seen == 0) L.dyn_t2_ema_cos = mean_cos;
+    else L.dyn_t2_ema_cos = 0.65 * L.dyn_t2_ema_cos + 0.35 * mean_cos;
+    ++L.dyn_t2_t3_seen;
+    if (L.dyn_t2_t3_seen >= 2) {
+        if (!L.dyn_t2_demoted && L.dyn_t2_ema_cos < (double) L.dyn_t2_thresh) {
+            L.dyn_t2_demoted = true;
+            L.dyn_t2_since_probe = 0;
+        } else if (L.dyn_t2_demoted && L.dyn_t2_ema_cos > (double) L.dyn_t2_thresh + 0.03) {
+            L.dyn_t2_demoted = false;
+        }
+    }
+}
+
+void Window::loop_dyn_t2_report(FILE* f) const {
+    if (!lp_ || !lp_->dyn_t2_on || lp_->dyn_t2_wins_total <= 0) return;
+    std::fprintf(f, "stream dyn-T2           demoted %lld / %lld thinking windows (%.1f%%, ema_cos=%.4f, thresh=%.3f)\n",
+                 (long long) lp_->dyn_t2_wins_demoted, (long long) lp_->dyn_t2_wins_total,
+                 100.0 * (double) lp_->dyn_t2_wins_demoted / (double) lp_->dyn_t2_wins_total,
+                 lp_->dyn_t2_ema_cos, lp_->dyn_t2_thresh);
 }
 
 bool Window::loop_diag_active() const { return lp_ != nullptr && lp_->diag; }
@@ -1039,7 +1246,7 @@ void Window::loop_diag_route(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
 
 void Window::loop_diag_record(int Tn, int64_t pos0) {
     if (!lp_ || !lp_->diag) return;
-    const int eff_T = adaptive_t1_ ? 1 : active_loop_passes();
+    const int eff_T = loop_eff_T();
     if (eff_T < 3) return;
     LoopA& L = *lp_;
     if (L.diag_pos_base < 0 || pos0 < L.diag_pos_base) L.diag_pos_base = pos0;
@@ -1175,5 +1382,9 @@ void Window::loop_diag_record(int Tn, int64_t pos0) {
             std::fprintf(stderr, "  LOOP_DIAG_GDN(%d layers) cos(S0,S1)=%.5f cos(S1,S2)=%.5f (min=%.5f) cos(S0,S2)=%.5f relL2(S2-S1)=%.4f\n",
                          ng, g_c01 / ng, g_c12 / ng, g_min12, g_c02 / ng, g_rel12 / ng);
     }
+    if (L.dyn_t2_on && L.dyn_t2_wins_total > 0 && (L.dyn_t2_wins_total % 16 == 0))
+        std::fprintf(stderr, "strata metal: dyn-T2 demoted %lld/%lld thinking windows (%.1f%%, ema_cos=%.4f)\n",
+                     (long long) L.dyn_t2_wins_demoted, (long long) L.dyn_t2_wins_total,
+                     100.0 * (double) L.dyn_t2_wins_demoted / (double) L.dyn_t2_wins_total, L.dyn_t2_ema_cos);
 }
 

@@ -38498,6 +38498,28 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_ACE_TABLE",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1740,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Path to offline 40 KB ACE (arXiv:2609.05228) per-(layer, expert) structural importance table float32[nl*nexp] used by ACE-LoopPassOnly."
+  },
+  {
    "name": "STRATA_METAL_AHEAD_EARLY",
    "backends": [
     "metal"
@@ -40640,6 +40662,94 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LOOP_ACE_K",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1756,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in ACE-LoopPassOnly fixed top-K routed experts kept by w*ace_score on looped core passes >= STRATA_METAL_LOOP_ACE_MIN_PASS (0 = off)."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_ACE_MIN_K",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1766,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Minimum routed experts preserved per token under adaptive STRATA_METAL_LOOP_ACE_TAU pruning (default 4)."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_ACE_MIN_PASS",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1764,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "First looped core pass index subject to ACE-LoopPassOnly pruning (default 2 = pass 2 only; 1 = pass 1..2)."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_ACE_TAU",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1760,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in adaptive ACE-LoopPassOnly threshold: drop experts with score/sum_score < tau on looped passes >= min_pass while keeping >= min_k and tail_keep_min weight (0 = off)."
+  },
+  {
    "name": "STRATA_METAL_LOOP_ADAPTIVE",
    "backends": [
     "metal"
@@ -40701,6 +40811,50 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "Opt-in (=1) Looped v4 X-Ray telemetry on Metal: logs per-pass core-exit convergence/oscillation (R0/R1/R2), cross-loop GDN state cosine similarity, and cross-pass MoE top-k routing overlap/tail mass. Zero allocation/overhead when unset."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_DYN_T2",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 476,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in oscillation-triggered dynamic T=3->T=2 demotion threshold on EMA cos(d2, d1) inside <think> (e.g. -0.14; 0 = off). Best paired with SHARE_GDN=1 + SHARE_QSA=1."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_DYN_T2_PROBE",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 480,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Probe cadence (windows) for dynamic T=3->T=2 oscillation demotion to periodically re-check T=3 convergence (default 8)."
   },
   {
    "name": "STRATA_METAL_LOOP_MM",
@@ -40820,6 +40974,72 @@
    "note": "Number of trailing prompt tokens kept at full depth. A positive value enables one-pass prefill before the tail.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_LOOP_RLD",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 469,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in RLD (Recurrent Loop Damping) overshoot damping coefficient lambda in [0, 1] applied when cos(R2-R1, R1-R0) < 0 (0 = off)."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_RLD_MODE",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 471,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in RLD cosine-gated LoopCD mode on T>=3: 0=off, 1=hard cos-gate + damping, 2=smooth cos-gate + damping, 3=full LoopCD + damping."
+  },
+  {
+   "name": "STRATA_METAL_LOOP_SHARE_GDN",
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 1392,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-13",
+   "status": "research",
+   "owner": "metal/engine",
+   "note": "Opt-in cross-loop GDN state sharing: 0=off (54 slots), 2=pass 2 shares pass 1 GDN state (42 slots), 1=pass 1..2 share pass 0 GDN state (30 slots)."
   },
   {
    "name": "STRATA_METAL_LOOP_SHARE_QIDS",

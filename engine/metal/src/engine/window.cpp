@@ -453,12 +453,26 @@ private:
     int loop_next_layer(int l) const;
     bool loop_core_info(int& lo, int& hi, int& passes) const;
     void loop_cd_fill(int Tn);
-    void loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok);
+    void loop_cd_apply(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int ntok, int eff_T);
+    int loop_eff_T() const;
+    bool loop_dyn_t2_want(int64_t pos0);
+    void loop_dyn_t2_update(int Tn, int64_t pos0);
+    void loop_dyn_t2_report(FILE* f) const;
     void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                          const std::function<void(int)>& run_layer,
                          const std::function<void(int)>& materialize, bool& pending);
     void loop_clone_pass0_state(int64_t pos0, int Tn);
     int loop_gi(int l) const;
+    int loop_core_g_idx(int l) const;
+    bool loop_gdn_readonly() const;
+    bool loop_gdn_shared_owner(int l) const;
+    void loop_ensure_gdn_pscratch();
+    void loop_free_gdn_pscratch();
+    void loop_copy_f32(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, size_t src_off,
+                       const mtl::Buffer& dst, size_t dst_off, uint32_t n_floats);
+    void loop_gdn_prompt_args(std::vector<mtl::Dispatch>& ds, int l, int gi, int hp,
+                              mtl::Arg& st_arg, mtl::Arg& h_in_arg, mtl::Arg& h_out_arg);
+    void loop_fold_shared_gdn(std::vector<mtl::Dispatch>& ds, int hp);
     int loop_qi(int l) const;
     int loop_core_q_idx(int l) const;
     int loop_core_q_idx_from_qi(int qi) const;
@@ -571,6 +585,7 @@ private:
     bool kv_k4_ = false; // FWHT K4V4 mode: 256-pt Walsh-Hadamard + 4-bit K & V (per-32 fp16 scales), STRATA_METAL_KV_K4=1
     bool idx_f16_ = false; // FP16 QSA indexer pooled keys (STRATA_METAL_IDX_FP16=1): 2x smaller & faster at 256K-1M
     int loop_share_qsa_ = 0; // STRATA_METAL_LOOP_SHARE_QSA=1 (p1/p2 share p0 KV, 10 QSA) | 2 (p2 shares p1 KV, 14 QSA)
+    int loop_share_gdn_ = 0; // STRATA_METAL_LOOP_SHARE_GDN=1 (p1/p2 share p0 GDN, 30 slots) | 2 (p2 shares p1 GDN, 42 slots)
     bool prefill_topk2_ = false; // Reuse the exact decode selector for prompt batches.
     bool loop_share_qids_ = false; // STRATA_METAL_LOOP_SHARE_QIDS=1: reuse pass-0 resolved qids on pass 1..T-1
     mtl::Buffer qids_core_; // [4][MAXT][G_BUD] int32: pass-0 selected/resolved block IDs for core QSA layers
@@ -632,6 +647,7 @@ private:
     bool req_cd_thinking_ = false; // per-request <think>-only LoopCD-Hidden gating
     bool loop_adaptive_ = false; // STRATA_METAL_LOOP_ADAPTIVE=1: T inside <think>, T=1 after </think>
     bool adaptive_t1_ = false;   // current decode window runs at T=1 (pass 0 only)
+    bool dyn_t2_active_ = false; // Track 2C: current thinking decode window demoted T=3 -> T=2 on RLD oscillation
     int64_t adaptive_skip_pos_ = INT64_MAX; // earliest KV pos where adaptive T=1 skipped pass 1..T-1
     bool loop_prefill_t1_ = false; // STRATA_METAL_LOOP_PREFILL_T1=1: T=1 prefill with pass 0 -> pass 1..T-1 state clone
     int64_t loop_prefill_tail_ = 0; // STRATA_METAL_LOOP_PREFILL_TAIL=N: keep final N prompt tokens at full T
@@ -668,6 +684,7 @@ private:
         std::vector<int> waits;                 // Split-MoE: delayed GPU waits overlapping shared + resident experts with SSD
         std::vector<int> cut_l;                 // the physical layer of each cut (a looped core visits its layers again)
         std::vector<int8_t> cut_role;           // 0: whole at_layer, 1: begin_layer + split plan, 2: finish_layer
+        std::vector<int8_t> cut_pass;           // loop pass index (0, 1, 2, ...) of each cut
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int64_t, Cached> wcache_;
@@ -682,13 +699,22 @@ private:
     int tail_skip_min_row_ = 0;            // STRATA_METAL_TAIL_SKIP_MIN_ROW: protect rows < min_row (1 = row 0 lossless)
     int moe_spec_miss_cap_ = -1;           // STRATA_METAL_MOE_SPEC_MISS_CAP=B (>=0): opt-in cap on extra SSD misses for spec rows t>=1
     uint64_t tail_skipped_ = 0;            // cumulative missed tail experts skipped
+    // Track 3 (ACE arXiv:2609.05228 + ACE-LoopPassOnly): opt-in structural-norm-weighted pruning on looped passes
+    std::vector<float> ace_scores_;        // STRATA_METAL_ACE_TABLE: float[nl * nexp] normalized expert output norms
+    int loop_ace_k_ = 0;                   // STRATA_METAL_LOOP_ACE_K=k: keep top-k by w*ace_score on pass >= min_pass
+    float loop_ace_tau_ = 0.0f;            // STRATA_METAL_LOOP_ACE_TAU=tau: adaptive drop if score/sum < tau (keeping >= min_k)
+    int loop_ace_min_pass_ = 2;            // STRATA_METAL_LOOP_ACE_MIN_PASS=p (default 2 = pass 2 only; 1 = pass 1..2; 0 = all)
+    int loop_ace_min_k_ = 4;               // STRATA_METAL_LOOP_ACE_MIN_K=k (default 4)
+    uint64_t ace_skipped_ = 0, ace_total_ = 0;
     mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
     std::vector<uint8_t> emask_host_;
     std::string reap_path_;
     std::vector<int>* cuts_ = nullptr;
     std::vector<int>* cut_wait_ = nullptr;
     std::vector<int8_t>* cut_role_ = nullptr;
+    std::vector<int8_t>* cut_pass_ = nullptr;
     const std::vector<int8_t>* run_cut_role_ = nullptr;
+    const std::vector<int8_t>* run_cut_pass_ = nullptr;
     mtl::Buffer predL_, predL2_;     // 48 x MAXT x 512: layer l + 1's (l + 2's) router logits from layer l's FFN input
     int seg_T_ = 0;
     bool stream_arena(std::string& err);
@@ -716,6 +742,12 @@ public:
         if (tail_skipped_ > 0)
             std::fprintf(f, "stream tail-skip        %llu missed tail experts skipped (tau=%.3f, min_res=%.2f, min_row=%d, cap=%d)\n",
                          (unsigned long long) tail_skipped_, tail_skip_, tail_keep_min_, tail_skip_min_row_, moe_spec_miss_cap_);
+        if (ace_total_ > 0)
+            std::fprintf(f, "stream ACE-Loop         %llu / %llu routed slots pruned (%.1f%%, k=%d, tau=%.3f, min_pass=%d, table=%s)\n",
+                         (unsigned long long) ace_skipped_, (unsigned long long) ace_total_,
+                         100.0 * (double) ace_skipped_ / (double) ace_total_,
+                         loop_ace_k_, loop_ace_tau_, loop_ace_min_pass_, ace_scores_.empty() ? "uniform" : "loaded");
+        loop_dyn_t2_report(f);
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],
@@ -732,7 +764,7 @@ public:
         wait = st_ ? st_->wait_ms() : 0.;
         kv = kv_ssd_ ? kv_ssd_->stats().read_bytes : 0;
     }
-    int last_depth() const { return lp_ && !adaptive_t1_ ? active_loop_passes() : 1; }
+    int last_depth() const { return loop_eff_T(); }
     void kv_ssd_report(FILE* f) const {
         if (kv_ssd_) kv_ssd_->report(f);
     }
@@ -807,8 +839,71 @@ public:
         int first_kept_k[MAXT];
         for (int t = 0; t < T && t < MAXT; ++t) first_kept_k[t] = -1;
         for (int i = 0; i < N_ent; ++i) { eff_ids[i] = raw_ids[i]; eff_wts[i] = raw_wts[i]; }
-        const bool do_moespec = (moe_spec_miss_cap_ >= 0 && T >= 2 && T <= MAXT);
-        if (do_moespec) {
+        const int cpass = (run_cut_pass_ && (size_t) s < run_cut_pass_->size()) ? (*run_cut_pass_)[(size_t) s] : 0;
+        const bool do_ace = ((loop_ace_k_ > 0 && loop_ace_k_ < K) || loop_ace_tau_ > 0.0f) &&
+                            cpass >= loop_ace_min_pass_ && T <= MAXT;
+        const bool do_moespec = !do_ace && (moe_spec_miss_cap_ >= 0 && T >= 2 && T <= MAXT);
+        if (do_ace) {
+            const float* arow = (!ace_scores_.empty() && l >= 0 && l < G_NL)
+                                    ? (ace_scores_.data() + (size_t) l * (size_t) nexp_) : nullptr;
+            for (int t = 0; t < T; ++t) {
+                ace_total_ += (uint64_t) K;
+                float sc[16];
+                int ord[16];
+                float sc_sum = 0.0f, w_sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const int e = raw_ids[t * K + k];
+                    const float w = raw_wts[t * K + k];
+                    const float imp = (arow && e >= 0 && e < nexp_) ? arow[e] : 1.0f;
+                    sc[k] = w * imp;
+                    sc_sum += sc[k];
+                    w_sum += w;
+                    ord[k] = k;
+                }
+                // Sort ord[0..K-1] descending by ACE score = w_k * structural_importance(l, e)
+                for (int a = 0; a < K; ++a)
+                    for (int b = a + 1; b < K; ++b)
+                        if (sc[ord[b]] > sc[ord[a]]) std::swap(ord[a], ord[b]);
+                int keep_n = K;
+                if (loop_ace_k_ > 0 && loop_ace_k_ < K) {
+                    keep_n = std::max(1, loop_ace_k_);
+                } else if (loop_ace_tau_ > 0.0f && sc_sum > 1e-6f) {
+                    const int mk = std::max(1, std::min(K, loop_ace_min_k_));
+                    float cum_w = 0.0f;
+                    keep_n = 0;
+                    for (int r = 0; r < K; ++r) {
+                        const int k = ord[r];
+                        const bool must = (r < mk) || (cum_w < tail_keep_min_ * w_sum);
+                        if (must || sc[k] >= loop_ace_tau_ * sc_sum) {
+                            cum_w += raw_wts[t * K + k];
+                            ++keep_n;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                first_kept_k[t] = ord[0];
+                if (keep_n < K) {
+                    float kept_w = 0.0f;
+                    for (int r = 0; r < keep_n; ++r) kept_w += raw_wts[t * K + ord[r]];
+                    const int n_skip = K - keep_n;
+                    for (int r = keep_n; r < K; ++r) {
+                        const int idx = t * K + ord[r];
+                        skipped[idx] = true;
+                        eff_ids[idx] = -1;
+                        ++ace_skipped_;
+                    }
+                    if (kept_w > 1e-6f) {
+                        const float inv = w_sum / kept_w;
+                        for (int r = 0; r < keep_n; ++r) {
+                            const int idx = t * K + ord[r];
+                            eff_wts[idx] = raw_wts[idx] * inv;
+                        }
+                        eff_wts[t * K + first_kept_k[t]] /= (float) (1 + n_skip);
+                    }
+                }
+            }
+        } else if (do_moespec) {
             // SSD-aware MoE-Spec: row 0 (guaranteed token) is ALWAYS 100% lossless; resident experts are always free;
             // extra SSD misses appearing only in speculative rows t >= 1 are capped to top-B by aggregate routing weight.
             int row0_miss[16]; int n_r0 = 0;
@@ -970,7 +1065,7 @@ public:
         pb[P_NG] = nb;
         pb[P_IGU] = gx_gu; pb[P_IGU + 1] = nb; pb[P_IGU + 2] = 1;
         pb[P_IDN] = gx_dn; pb[P_IDN + 1] = nb; pb[P_IDN + 2] = 1;
-        if ((do_moespec || tail_skip_ > 0.0f) && T <= MAXT) {
+        if ((do_ace || do_moespec || tail_skip_ > 0.0f) && T <= MAXT) {
             for (int t = 0; t < T; ++t)
                 for (int k = 0; k < K; ++k)
                     if (skipped[t * K + k]) pa[P_TOKENT + t * K + k] = pa[P_TOKENT + t * K + first_kept_k[t]];
@@ -1379,6 +1474,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             std::fprintf(stderr, "strata metal: Cross-Loop QSA Sharing ON (mode=%d -> %d QSA layers%s)\n",
                          loop_share_qsa_, G_NL / G_QI + loop_extra_qsa(),
                          loop_share_qids_ ? ", share_qids=1" : "");
+        if (const char* esg = std::getenv("STRATA_METAL_LOOP_SHARE_GDN"); esg && *esg) {
+            const int m = std::atoi(esg);
+            if (m == 1 || m == 2) loop_share_gdn_ = m;
+        }
+        if (loop_share_gdn_ > 0)
+            std::fprintf(stderr, "strata metal: Cross-Loop GDN Sharing ON (mode=%d -> %zu GDN slots)\n",
+                         loop_share_gdn_, gdn_slots().size());
         const char* ela = std::getenv("STRATA_METAL_LOOP_ADAPTIVE");
         loop_adaptive_ = ela && std::atoi(ela) != 0;
         if (loop_adaptive_)
@@ -1411,8 +1513,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
     const size_t NGS = gdn_slots().size();   // G_NGDN, plus the looped core's extra passes
-    qkvL_ = A(4 * NGS * MAXT * G_CONV); alL_ = A(4 * NGS * MAXT * G_HV); beL_ = A(4 * NGS * MAXT * G_HV);
-    zL_ = A(4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
+    const size_t NQL = NGS + (loop_share_gdn_ > 0 ? 1u : 0u);   // +1 scratch slot for read-only shared GDN passes
+    qkvL_ = A(4 * NQL * MAXT * G_CONV); alL_ = A(4 * NQL * MAXT * G_HV); beL_ = A(4 * NQL * MAXT * G_HV);
+    zL_ = A(4 * NQL * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
     if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); sxg_ = A(4 * (776 + (size_t) MAXT * TOPK)); }
@@ -1633,6 +1736,36 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             moe_spec_miss_cap_ = std::atoi(emc);
             if (moe_spec_miss_cap_ >= 0) split_moe_ = true;
         }
+        if (const char* eat = std::getenv("STRATA_METAL_ACE_TABLE"); eat && *eat) {
+            if (FILE* af = std::fopen(eat, "rb")) {
+                std::vector<float> buf((size_t) G_NL * (size_t) nexp_);
+                if (std::fread(buf.data(), sizeof(float), buf.size(), af) == buf.size()) {
+                    ace_scores_ = std::move(buf);
+                    std::fprintf(stderr, "strata metal: ACE importance table loaded (%s, %d x %d)\n", eat, G_NL, nexp_);
+                } else {
+                    std::fprintf(stderr, "strata metal: ACE table %s wrong size (expected %zu bytes)\n", eat, buf.size() * 4);
+                }
+                std::fclose(af);
+            } else {
+                std::fprintf(stderr, "strata metal: cannot open STRATA_METAL_ACE_TABLE=%s\n", eat);
+            }
+        }
+        if (const char* eak = std::getenv("STRATA_METAL_LOOP_ACE_K"); eak && *eak) {
+            loop_ace_k_ = std::atoi(eak);
+            if (loop_ace_k_ > 0) split_moe_ = true;
+        }
+        if (const char* eau = std::getenv("STRATA_METAL_LOOP_ACE_TAU"); eau && *eau) {
+            loop_ace_tau_ = std::max(0.0f, std::min(0.5f, (float) std::atof(eau)));
+            if (loop_ace_tau_ > 0.0f) split_moe_ = true;
+        }
+        if (const char* eap = std::getenv("STRATA_METAL_LOOP_ACE_MIN_PASS"); eap && *eap)
+            loop_ace_min_pass_ = std::max(0, std::atoi(eap));
+        if (const char* eam = std::getenv("STRATA_METAL_LOOP_ACE_MIN_K"); eam && *eam)
+            loop_ace_min_k_ = std::max(1, std::min(TOPK, std::atoi(eam)));
+        if (loop_ace_k_ > 0 || loop_ace_tau_ > 0.0f)
+            std::fprintf(stderr, "strata metal: ACE-LoopPassOnly ON (k=%d, tau=%.3f, min_pass=%d, min_k=%d, table=%s)\n",
+                         loop_ace_k_, loop_ace_tau_, loop_ace_min_pass_, loop_ace_min_k_,
+                         ace_scores_.empty() ? "uniform" : "loaded");
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
         if (st_pred_) predL_ = A(4 * (size_t) G_NL * MAXT * 512);
@@ -1934,10 +2067,14 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     if (l % G_QI != G_QI - 1) {
         const int gi = loop_gi(l);
         // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
-        // from the inputs kept per layer (qkvL_ ...)
-        const bool self_commit = ntok == 1;
+        // from the inputs kept per layer (qkvL_ ...).  With STRATA_METAL_LOOP_SHARE_GDN, read-only passes use a
+        // scratch input slot (gst_.size()) with commit=0, and Tn==1 shared-owner layers defer commit to loop_fold_shared_gdn.
+        const bool gdn_ro = !rows_ && loop_gdn_readonly();
+        const bool gdn_defer = !rows_ && ntok == 1 && loop_gdn_shared_owner(l);
+        const bool self_commit = (ntok == 1) && !gdn_ro && !gdn_defer;
         const uint32_t cm = self_commit ? 1u : 0u;
-        const size_t o_qkv = (size_t) gi * MAXT * G_CONV * 4, o_ab = (size_t) gi * MAXT * G_HV * 4, o_z = (size_t) gi * MAXT * G_ZV * 4;
+        const int li_buf = gdn_ro ? (int) gst_.size() : gi;
+        const size_t o_qkv = (size_t) li_buf * MAXT * G_CONV * 4, o_ab = (size_t) li_buf * MAXT * G_HV * 4, o_z = (size_t) li_buf * MAXT * G_ZV * 4;
         gemv(ds, T(b + "attn_qkv.weight"), XA_, qkvL_, G_CONV, ntok, o_qkv);
         nb_ = true;
         gemv(ds, T(b + "attn_gate.weight"), XA_, zL_, G_ZV, ntok, o_z);
@@ -2078,6 +2215,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 cuts_->push_back(cpos);
                 if (cut_wait_) cut_wait_->push_back(cpos);
                 cut_role_->push_back(3);
+                if (cut_pass_) cut_pass_->push_back((int8_t) pass_);
                 cut_l_->push_back(qi);
             }
         }
@@ -2375,6 +2513,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             cuts_->push_back((int) ds.size());
             if (cut_l_) cut_l_->push_back(l);
             cut_role_->push_back(1);
+            if (cut_pass_) cut_pass_->push_back((int8_t) pass_);
             nb_ = false;
             gemv(ds, T(b + "ffn_gate_shexp.weight"), XF_, gsh_, NFF, ntok);
             nb_ = true;
@@ -2402,6 +2541,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             cuts_->push_back(wait1);
             if (cut_l_) cut_l_->push_back(l);
             cut_role_->push_back(2);
+            if (cut_pass_) cut_pass_->push_back((int8_t) pass_);
             nb_ = false;
             push(ds, g);    // resident moe_gu(plan_)
             nb_ = false;
@@ -2423,6 +2563,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 cuts_->push_back((int) ds.size());   // the host's turn: this layer's experts put in place
                 if (cut_l_) cut_l_->push_back(l);
                 if (cut_role_) cut_role_->push_back(0);
+                if (cut_pass_) cut_pass_->push_back((int8_t) pass_);
                 if (cut_wait_) cut_wait_->push_back((int) ds.size());
             }
             push(ds, g);
@@ -2530,7 +2671,9 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             if (adaptive_t1_) adaptive_skip_pos_ = std::min(adaptive_skip_pos_, pos0);
         }
     }
-    const int eff_passes = (lp_ && !adaptive_t1_) ? req_passes : 1;
+    const bool dyn_t2_now = !rows_ && is_decode && lp_ && !adaptive_t1_ && req_passes >= 3 && loop_dyn_t2_want(pos0);
+    dyn_t2_active_ = dyn_t2_now;
+    const int eff_passes = loop_eff_T();
     const bool cd_active = !rows_ && loop_cd_active(eff_passes);
     if (cd_active) loop_cd_fill(Tn);
     const double t0 = now_ms();
@@ -2630,6 +2773,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cuts_ = (stream_ || kv_ssd_) ? &cw.cuts : nullptr;
     cut_wait_ = stream_ && split_moe_ ? &cw.waits : nullptr;
     cut_role_ = (stream_ && split_moe_) || kv_ssd_ ? &cw.cut_role : nullptr;
+    cut_pass_ = cut_role_ ? &cw.cut_pass : nullptr;
     cut_l_ = (stream_ && (lp_ || split_moe_)) || kv_ssd_ ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
@@ -2708,6 +2852,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cuts_ = nullptr;
     cut_wait_ = nullptr;
     cut_role_ = nullptr;
+    cut_pass_ = nullptr;
     cut_l_ = nullptr;
     seg_T_ = Tn;
     const double r0 = now_ms();
@@ -2773,11 +2918,13 @@ double Window::run_ds(Cached& c) {
     if (c.cuts.empty()) return cx_->run_graph(c.ds);
     run_cut_l_ = c.cut_l.empty() ? nullptr : &c.cut_l;
     run_cut_role_ = c.cut_role.empty() ? nullptr : &c.cut_role;
+    run_cut_pass_ = c.cut_pass.empty() ? nullptr : &c.cut_pass;
     const double r = c.waits.empty()
         ? cx_->run_graph_seg(c.ds, c.cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this)
         : cx_->run_graph_seg(c.ds, c.cuts, c.waits, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
     run_cut_l_ = nullptr;
     run_cut_role_ = nullptr;
+    run_cut_pass_ = nullptr;
     return r;
 }
 
@@ -3297,7 +3444,10 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
         std::fprintf(stderr, "strata metal: window pos %lld token %d -> %d (top %d %.4f, 2nd %d %.4f, margin %.4f) %.2f ms (GPU %.2f ms, %d dispatches)\n",
                      (long long) pos0, tokens[0], out[0], i1, lg[i1], i2, lg[i2], lg[i1] - lg[i2], now_ms() - t0, last_gpu_ms_, last_n_disp_);
     }
-    if (head && !rows_) loop_diag_record(Tn, pos0);
+    if (head && !rows_) {
+        loop_diag_record(Tn, pos0);
+        loop_dyn_t2_update(Tn, pos0);
+    }
     return true;
 }
 
@@ -4709,6 +4859,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, p.mixed, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2: --draft-tap block-input
         if (l % 4 != 3) {
             const int gi = loop_gi(l);
+            mtl::Arg st_arg = mtl::Arg::B(gst_[(size_t) gi]);
+            mtl::Arg h_in_arg = mtl::Arg::B(ghist_[hp_][(size_t) gi]);
+            mtl::Arg h_out_arg = mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]);
+            if (loop_share_gdn_ > 0) loop_gdn_prompt_args(ds, l, gi, hp_, st_arg, h_in_arg, h_out_arg);
             dq(TN(b + "attn_qkv.weight"), p.Wqkv);
             dq(TN(b + "attn_gate.weight"), p.Wz);
             dq(TN(b + "ssm_alpha.weight"), p.Wal);
@@ -4720,10 +4874,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
             D(PP(p.lgdn, "gdn_pre"),
-              {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
+              {mtl::Arg::B(p.qkv), h_in_arg, mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
                mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
                mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
-               mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+               h_out_arg, mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
             static const bool gdn_scanf = [this] {
                 const char* e = std::getenv("STRATA_METAL_GDN_SCANF");
                 if (e) return std::string(e) != "0";
@@ -4735,18 +4889,18 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                   {mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                    mtl::Arg::B(p.gU), mtl::Arg::B(p.gW), mtl::Arg::B(p.glgo), mtl::Arg::B(p.gMo), mtl::Arg::V(ga)}, G_HV, nc, 256);
                 D(PP(p.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0), "gdn_cstate2"),
-                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gU), mtl::Arg::B(p.gW),
+                  {st_arg, mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gU), mtl::Arg::B(p.gW),
                    mtl::Arg::B(p.glgo), mtl::Arg::B(p.gMo), mtl::Arg::B(p.go), mtl::Arg::V(ga)}, G_HV * 4, 1, 128);
                 D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                                            mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
             } else if (gdn_scanf) {
                 D(PP(p.lgdn, "gdn_scanf_8", mtl::Constants().i(6, 0), "gdn_scanf_8"),
-                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
+                  {st_arg, mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                    mtl::Arg::B(p.gkq), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                    mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, 1, 512);
             } else {
                 D(PP(p.lgdn, gdn_scan_name(cx_->device_name(), T), mtl::Constants().i(6, 0), gdn_scan_name(cx_->device_name(), T)),
-                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
+                  {st_arg, mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                    mtl::Arg::B(p.gkq), mtl::Arg::B(p.go), mtl::Arg::V(ga)}, G_HV * 4, 1, 32 * 4);
                 D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                                            mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);

@@ -259,3 +259,67 @@ kernel void loop_cd_hidden_per_tok(device const float* m_cur [[buffer(0)]], devi
         yr[i] = bv * scale;
     }
 }
+
+// Track 2B (RLD — Recurrent Loop Damping, Nov 2026): cosine-gated LoopCD + oscillation midpoint damping.
+// Uses R_2 (m_cur), R_1 (m_prev), R_0 (m_ref) already in memory. Computes per-stream cos(d2, d1) where
+// d1 = R_1 - R_0, d2 = R_2 - R_1.
+//   rld_mode == 1: hard cosine-gated LoopCD (omega_eff = cos > 0 ? omega : 0) + optional damping (-lambda*cos*d2 when cos < 0)
+//   rld_mode == 2: smooth cosine-gated LoopCD (omega_eff = cos > 0 ? omega : omega*(1+cos)) + damping (-lambda*cos*d2 when cos < 0)
+//   rld_mode == 3: keep full LoopCD omega + pure RLD damping (-lambda*cos*d2 when cos < 0)
+// Always preserves per-stream RMS norm identically to loop_cd_hidden_per_tok.
+kernel void loop_rld_cd_per_tok(device const float* m_cur [[buffer(0)]], device const float* m_prev [[buffer(1)]],
+                                device const float* m_ref [[buffer(2)]], device float* R_out [[buffer(3)]],
+                                device const float* omega_per_tok [[buffer(4)]], constant HcArgs& p [[buffer(5)]],
+                                constant float& rld_lambda [[buffer(6)]], constant uint& rld_mode [[buffer(7)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm1[8], sm2[8], sm3[8];
+    const uint c = tg.x, t = tg.y;
+    const float omega = omega_per_tok[t];
+    const size_t base = ((size_t) t * p.hc + c) * p.n_embd;
+    device const float* cr = m_cur + base;
+    device const float* pr = m_prev + base;
+    device const float* rr = m_ref + base;
+    device float* yr = R_out + base;
+    float d12 = 0.0f, n1 = 0.0f, n2 = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float d1 = pr[i] - rr[i];
+        const float d2 = cr[i] - pr[i];
+        d12 += d1 * d2;
+        n1 += d1 * d1;
+        n2 += d2 * d2;
+    }
+    d12 = tg_sum(d12, sm1, tid);
+    n1 = tg_sum(n1, sm2, tid);
+    n2 = tg_sum(n2, sm3, tid);
+    const float cos12 = d12 / sqrt(n1 * n2 + 1e-12f);
+    const float neg = max(0.0f, -cos12);
+    const float damp = min(0.6f, rld_lambda * neg);
+    float om_eff = omega;
+    if (rld_mode == 1u) om_eff = (cos12 > 0.0f) ? omega : 0.0f;
+    else if (rld_mode == 2u) om_eff = (cos12 > 0.0f) ? omega : omega * max(0.0f, 1.0f + cos12);
+    if (om_eff == 0.0f && damp == 0.0f) {
+        if (yr != cr) {
+            for (uint i = tid; i < p.n_embd; i += LTG) yr[i] = cr[i];
+        }
+        return;
+    }
+    float sc = 0.0f, sb = 0.0f;
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float cv = cr[i];
+        const float pv = pr[i];
+        const float rv = rr[i];
+        const float bv = (cv - damp * (cv - pv)) + om_eff * (cv - rv);
+        sc += cv * cv;
+        sb += bv * bv;
+    }
+    sc = tg_sum(sc, sm1, tid);
+    sb = tg_sum(sb, sm2, tid);
+    const float scale = sqrt(sc / (float) p.n_embd + 1e-6f) / sqrt(sb / (float) p.n_embd + 1e-6f);
+    for (uint i = tid; i < p.n_embd; i += LTG) {
+        const float cv = cr[i];
+        const float pv = pr[i];
+        const float rv = rr[i];
+        const float bv = (cv - damp * (cv - pv)) + om_eff * (cv - rv);
+        yr[i] = bv * scale;
+    }
+}

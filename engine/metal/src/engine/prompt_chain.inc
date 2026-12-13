@@ -376,6 +376,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         if (taps_on_ && tap_block_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_copy_dispatch(ds, l, b.mixed, tap_pro_buf(b.C + MAXT), nT);   // DFlash2: --draft-tap block-input
         if (l % G_QI != G_QI - 1) {
             const int gi = loop_gi(l);
+            mtl::Arg st_arg = mtl::Arg::B(gst_[(size_t) gi]);
+            mtl::Arg h_in_arg = mtl::Arg::B(ghist_[hp][(size_t) gi]);
+            mtl::Arg h_out_arg = mtl::Arg::B(ghist_[1 - hp][(size_t) gi]);
+            if (loop_share_gdn_ > 0) loop_gdn_prompt_args(ds, l, gi, hp, st_arg, h_in_arg, h_out_arg);
             dq(T(bl + "ssm_out.weight"), b.Wout);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
             if (b.fused) {
@@ -385,11 +389,11 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 dq(T(bl + "ssm_beta.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
                 gemm(b.mixh, b.Wcat, b.yf, nT, G_GDNF, N);
                 D(P_(b.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
-                  {mtl::Arg::B(b.yf), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
+                  {mtl::Arg::B(b.yf), h_in_arg, mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(b.yf, (size_t) 4 * (G_CONV + G_ZV)), mtl::Arg::B(b.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV)),
                    mtl::Arg::B(W_, T(bl + "ssm_dt.bias").offset), mtl::Arg::B(W_, T(bl + "ssm_a").offset), mtl::Arg::B(b.gqn),
                    mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq),
-                   mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
+                   h_out_arg, mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             } else {
                 dq(T(bl + "attn_qkv.weight"), b.Wqkv);
@@ -401,14 +405,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 gemm(b.mixh, b.Wal, b.al, nT, G_HV, N);
                 gemm(b.mixh, b.Wbe, b.be, nT, G_HV, N);
                 D(P_(b.lgdn, "gdn_pre"),
-                  {mtl::Arg::B(b.qkv), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
+                  {mtl::Arg::B(b.qkv), h_in_arg, mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(b.al), mtl::Arg::B(b.be), mtl::Arg::B(W_, T(bl + "ssm_dt.bias").offset),
                    mtl::Arg::B(W_, T(bl + "ssm_a").offset), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc),
-                   mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
+                   mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), h_out_arg, mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             }
             D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
-              {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
+              {st_arg, mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
               G_HV * 4, 1, 32 * 4);
             if (b.fused)
@@ -791,6 +795,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         if (lp_) {
             // Shrink LoopA scratch back down to MAXT for decode (frees ~16-64 MB)
             LoopA& L = *lp_;
+            loop_free_gdn_pscratch();
             if (L.rows_cap > MAXT) {
                 cx_->free(L.anchor); cx_->free(L.mprev); cx_->free(L.ns); cx_->free(L.na);
                 cx_->free(L.rms); cx_->free(L.rms_ns); cx_->free(L.rms_d); cx_->free(L.tmp);
