@@ -178,6 +178,17 @@ public:
     int class_slots(int c) const { return cls_[(size_t) c].n; }
     uint64_t class_bytes(int c) const { return cls_[(size_t) c].pages * 16384ull; }
     int slot_of(int l, int e) const { return where_[(size_t) (l * 512 + e)]; }
+    // True when every active (unmasked) expert in layer l's size class is permanently resident (no eviction possible).
+    bool layer_pinned_resident(int l) const {
+        if (l < 0 || (size_t) l >= lay_.size()) return false;
+        const int ci = lay_[(size_t) l].cls;
+        return (size_t) ci < pinned_cls_.size() && pinned_cls_[(size_t) ci] != 0;
+    }
+    int pinned_resident_layers() const {
+        int n = 0;
+        for (int l = 0; l < nl_; ++l) if (layer_pinned_resident(l)) ++n;
+        return n;
+    }
     const uint8_t* slot_host(int s) const { return host_[(size_t) s]; }
     uint32_t smap_of(int l, int e) const { return smap_.as<uint32_t>()[l * 512 + e]; }
     uint32_t slot_code(int s) const { return code_[(size_t) s]; }
@@ -251,6 +262,7 @@ private:
     std::vector<uint16_t> freq_;      // (l * 512 + e) exponentially decayed decode frequency
     std::vector<uint64_t> prof_hits_; // (l * 512 + e) cumulative decode lookups for dump_profile()
     std::vector<uint8_t> emask_;      // optional (nl * 512) non-zero = masked/pruned expert (never loaded into arena)
+    std::vector<uint8_t> pinned_cls_; // per size class: 1 when every active expert of every layer in the class is resident and standalone prompt is on
     bool prefetch_ = true, fake_ = false, pre_mru_ = false, ahead_early_ = false;
     // begin_layer -> finish_layer
     int pend_l_ = -1, pend_T_ = 0, pend_next_l_ = -1;

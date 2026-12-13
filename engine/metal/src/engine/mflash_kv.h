@@ -149,6 +149,8 @@ public:
             L.epoch = 1;
             L.gpu_pinned_epoch = 0;
             L.used_slots = 0;
+            L.max_contig_blk = 0;
+            L.all_hot_identity = true;
         }
 
         // Start 6 NVMe I/O worker threads (matching ExpertStream)
@@ -206,6 +208,19 @@ public:
         return qi >= 0 && qi < n_qsa_ && layers_[(size_t) qi].evicted_any;
     }
 
+    // O(1) proof that every logical cell in [0, end_cell) across the first `n_layers` QSA layers is currently
+    // resident in the hot RAM pool at physical cell == logical cell (so resolve_qids is a bit-exact no-op).
+    bool all_hot_identity(int n_layers, int64_t end_cell) const {
+        if (end_cell <= 0 || end_cell > (int64_t) hot_cells()) return false;
+        const int n_blks = (int) ((end_cell + kBlk - 1) >> kBlkShift);
+        const int nl = std::min(n_layers, n_qsa_);
+        for (int qi = 0; qi < nl; ++qi) {
+            const Layer& L = layers_[(size_t) qi];
+            if (!L.all_hot_identity || L.evicted_any || L.max_contig_blk < n_blks) return false;
+        }
+        return true;
+    }
+
     bool is_cold_active(int qi, int64_t pos_end) const {
         return qi >= 0 && qi < n_qsa_ && (layers_[(size_t) qi].evicted_any || pos_end > hot_cells());
     }
@@ -240,7 +255,9 @@ public:
         L.epoch = 1;
         L.gpu_pinned_epoch = 0;
         L.used_slots = 0;
+        L.max_contig_blk = 0;
         L.evicted_any = false;
+        L.all_hot_identity = true;
         pooled_synced_rows_ = 0;
     }
 
@@ -745,6 +762,8 @@ public:
             map_span(0, n_blks, 0);
             L.used_slots = n_blks;
             L.evicted_any = false;
+            L.max_contig_blk = n_blks;
+            L.all_hot_identity = true;
         } else {
             const int sinks = std::min(kSinkBlks, n_hot_blks_);
             const int tail_n = n_hot_blks_ - sinks;
@@ -752,6 +771,8 @@ public:
             if (tail_n > 0) map_span(n_blks - tail_n, tail_n, sinks);
             L.used_slots = n_hot_blks_;
             L.evicted_any = true;
+            L.max_contig_blk = sinks;
+            L.all_hot_identity = false;
         }
         L.clock_hand = 0;
         for (int s : zero_slots_buf_) zero_slot(L, s);
@@ -1043,6 +1064,8 @@ public:
                     std::memcpy(Ld.ksc + (size_t) sd * len_sc_, d + off_ks_, len_sc_);
                     std::memcpy(Ld.vsc + (size_t) sd * len_sc_, d + off_vs_, len_sc_);
                     Ld.slot_dirty[(size_t) sd] = 0;
+                } else {
+                    Ld.all_hot_identity = false;
                 }
                 Ld.blk_on_disk[(size_t) b] = 1;
             }
@@ -1258,6 +1281,8 @@ public:
                 if (s >= 0) {
                     std::memcpy(part_ptr(L, part) + (size_t) s * part_blk_len + in_blk, in, take);
                     L.slot_dirty[(size_t) s] = 0;
+                } else {
+                    L.all_hot_identity = false;
                 }
                 L.blk_on_disk[(size_t) b] = 1;
                 in += take; pos += take; rem -= take;
@@ -1329,7 +1354,9 @@ private:
         uint32_t epoch = 1;
         uint32_t gpu_pinned_epoch = 0;
         int used_slots = 0;
+        int max_contig_blk = 0;
         bool evicted_any = false;
+        bool all_hot_identity = true;
     };
 
     void advance_epoch(Layer& L) {
@@ -1482,6 +1509,7 @@ private:
                         if (s >= 0) std::memcpy(part_ptr(L, p) + (size_t) s * pl, sp, want[p]);
                     }
                     if (s >= 0) L.slot_dirty[(size_t) s] = 0;
+                    else L.all_hot_identity = false;
                     L.blk_on_disk[(size_t) b] = 1;
                 }
                 if (!pwrite_all(slab.data(), slab_b, disk_off(qi, b0))) {
@@ -1587,6 +1615,13 @@ private:
                 ++L.used_slots;
                 L.slot_to_blk[(size_t) s] = new_blk;
                 L.blk_to_slot[(size_t) new_blk] = s;
+                if (s != new_blk) {
+                    L.all_hot_identity = false;
+                } else {
+                    while (L.max_contig_blk < n_hot_blks_ &&
+                           L.blk_to_slot[(size_t) L.max_contig_blk] == L.max_contig_blk)
+                        ++L.max_contig_blk;
+                }
                 return s;
             }
         }
@@ -1634,8 +1669,10 @@ private:
             }
             L.blk_to_slot[(size_t) old_b] = -1;
             L.evicted_any = true;
+            L.all_hot_identity = false;
             ++evicts_;
         }
+        if (victim != new_blk) L.all_hot_identity = false;
         L.slot_to_blk[(size_t) victim] = new_blk;
         L.blk_to_slot[(size_t) new_blk] = victim;
         return victim;

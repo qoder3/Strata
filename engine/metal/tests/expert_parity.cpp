@@ -145,6 +145,8 @@ const mtl::Buffer* g_xpx = nullptr;
 const mtl::Buffer* g_xph = nullptr;
 // EXPERT_F16=1: moe_gu16 / moe_down16 (STRATA_METAL_F16) - x from the half plane x * 4^-(i % 4), h handed down as half
 const bool g_f16 = std::getenv("EXPERT_F16") != nullptr;
+const bool g_h16_only = std::getenv("EXPERT_H16_ONLY") != nullptr && std::atoi(std::getenv("EXPERT_H16_ONLY")) != 0;
+const bool g_ne8 = std::getenv("EXPERT_NE8") != nullptr && std::atoi(std::getenv("EXPERT_NE8")) != 0;
 const mtl::Buffer* g_h16 = nullptr;
 
 void encode_layer(std::vector<mtl::Dispatch>& ds, const Kernels& K, const mtl::Buffer& W, size_t w_off,
@@ -441,9 +443,12 @@ int main(int argc, char** argv) {
         K.plan = cx.pipeline(lib, "moe_plan");
         K.prep = cx.pipeline(lib, "xprep");
         K.comb = cx.pipeline(lib, "moe_combine");
-        K.gu = cx.pipeline(lib, kname(g_f16 ? "moe_gu16" : "moe_gu", gu, a), mtl::Constants().i(22, std::getenv("MOE_PROBE") ? std::atoi(std::getenv("MOE_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr));
-        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b),
-                           mtl::Constants().b(23, std::getenv("QUANT_CTAB") != nullptr));
+        mtl::Constants gu_c = mtl::Constants().i(22, std::getenv("MOE_PROBE") ? std::atoi(std::getenv("MOE_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr);
+        mtl::Constants dn_c = mtl::Constants().b(23, std::getenv("QUANT_CTAB") != nullptr);
+        if (g_f16 && g_h16_only) gu_c.b(27, true);
+        if (g_f16 && g_ne8) { gu_c.b(28, true); dn_c.b(28, true); }
+        K.gu = cx.pipeline(lib, kname(g_f16 ? "moe_gu16" : "moe_gu", gu, a), gu_c);
+        K.dn = cx.pipeline(lib, kname(g_f16 ? "moe_down16" : "moe_down", dn == ref::Q2_0 && !g_dn_prep ? 142 : dn, b), dn_c);
         K.cgu = a;
         K.cdn = b;
         if (std::getenv("PIPE_INFO"))
@@ -522,7 +527,7 @@ int main(int argc, char** argv) {
         }
         std::vector<int> ids;
         std::vector<float> w;
-        random_routing(rng, ntok, NE, ids, w, 0.3);
+        random_routing(rng, ntok, NE, ids, w, share > 0.0 ? share : 0.3);
         mtl::Buffer bid = cx.alloc(4 * ids.size()), bw = cx.alloc(4 * w.size()), plan = cx.alloc(4 * P_INTS);
         std::memcpy(bid.ptr, ids.data(), 4 * ids.size());
         std::memcpy(bw.ptr, w.data(), 4 * w.size());
@@ -579,11 +584,19 @@ int main(int argc, char** argv) {
                 strata::kernels::cpu::hadamard_rotate(hf.data(), N_FF, 128, sgh);
                 for (int r = 0; r < N_FF; ++r) hr[r] = hf[r];
             }
-            for (int r = 0; r < N_FF; ++r) eh.add(h.as<float>()[ent * N_FF + r], hr[r]);
+            if (g_f16 && g_h16_only) {
+                for (int r = 0; r < N_FF; ++r) eh.add(64.0 * (double)h16.as<_Float16>()[ent * N_FF + r], hr[r]);
+            } else {
+                for (int r = 0; r < N_FF; ++r) eh.add(h.as<float>()[ent * N_FF + r], hr[r]);
+            }
             for (int r = 0; r < N_EMBD; ++r) {
                 double s = 0;
-                // the reference down uses the GPU's h (float) so that the y check isolates the down kernel ...
-                for (int k = 0; k < N_FF; ++k) s += (double)wd[r * N_FF + k] * h.as<float>()[ent * N_FF + k];
+                // the reference down uses the GPU's h (or 64*h16 when H16_ONLY) so that the y check isolates the down kernel ...
+                if (g_f16 && g_h16_only) {
+                    for (int k = 0; k < N_FF; ++k) s += (double)wd[r * N_FF + k] * (64.0 * (double)h16.as<_Float16>()[ent * N_FF + k]);
+                } else {
+                    for (int k = 0; k < N_FF; ++k) s += (double)wd[r * N_FF + k] * h.as<float>()[ent * N_FF + k];
+                }
                 yref[t * N_EMBD + r] += w[i] * s;
             }
         }

@@ -38813,6 +38813,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_CACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/mtl_rt.mm",
+     "line": 54,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default ON: SHA-256 keyed MTLBinaryArchive disk cache (~/Library/Caches/strata-metal); =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
+  },
+  {
    "name": "STRATA_METAL_CLASS_WASTE",
    "backends": [
     "metal"
@@ -39011,6 +39041,66 @@
    "note": "Output path for control-vector activation statistics.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 205,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (0=off, 1=mma16+M4 tiles, 2=mma32+M4 tiles, 3=M4 tiles only): staged simdgroup_matrix dense GEMV",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
+  },
+  {
+   "name": "STRATA_METAL_DENSE_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 201,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default 1: 2x1 multi-tile Q6_K lm_head MMA + fused SIMT shexp_gu_swiglu_q8_f16; =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
   },
   {
    "name": "STRATA_METAL_DENSE_TILES",
@@ -39385,6 +39475,36 @@
    "note": "on by default for a resident IQ3_S or Q2_0 pack (found from the GGUF file name; metal window.cpp f16_auto_for; owner yes 2026-11-07; M5 Max decode +9..15%, KL 0.009/0.016); STRATA_METAL_F16=0 turns it off, =1 turns it on for any pack; a streaming pack never",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_FLAT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 197,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default ON: flat zero-cut dispatch tape replay with PSO + buffer/offset dedup; =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
   },
   {
    "name": "STRATA_METAL_FUSE",
@@ -39804,6 +39924,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_HC_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 209,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (0=off, 1=half KS=8, 2=f32 KS=8, 3=half KS=4): simdgroup_matrix Q8_0 hyper-connection kernels",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
+  },
+  {
    "name": "STRATA_METAL_HY4_FLASH_KERNELS",
    "backends": [
     "metal"
@@ -40199,6 +40349,36 @@
    "note": "Number of hot KV positions in units of 1024. Defaults to 32 when the SSD tier is active.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_KV_HOT_NOCUT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 213,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (1): skip QSA role-3 host cuts while MFlashKV all_hot_identity proves physical_slot == logical_cell",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
   },
   {
    "name": "STRATA_METAL_KV_K4",
@@ -41447,6 +41627,36 @@
    "status": "default",
    "owner": "metal/engine",
    "note": "Metal routed MoE FP16 path (moe_gu16/moe_down16 with kArena + QUANT_CTAB) for GSQ-RCO IQ2/IQ3/IQ1_M experts under STRATA_METAL_F16=1 (default on; set =0 for FP32 A/B rollback)."
+  },
+  {
+   "name": "STRATA_METAL_MOE_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 189,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default ON under F16: MOE_H16_ONLY (skip dead fp32 h write) and MOE_NE8 (ne=5..8 single weight pass); =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
   },
   {
    "name": "STRATA_METAL_MOE_SPEC_MISS_CAP",
@@ -43795,6 +44005,72 @@
    "note": "[auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_XPREP_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 193,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default ON: consumer-driven XPREP_MASK (fc 29) skips dead prepared activation planes and S16 reductions; =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
+  },
+  {
+   "name": "STRATA_METAL_ZERO_CUT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2543,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 2543,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "default ON: skip Split-MoE host cuts and predictor GEMVs on permanently resident expert classes (when ACE off); =0 disables",
+   "retire_after": "",
+   "retired_in": "",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14"
   },
   {
    "name": "STRATA_MIRROR_MIB",

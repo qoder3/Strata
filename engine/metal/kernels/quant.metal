@@ -14,14 +14,19 @@
 #define STRATA_XH16_DECL
 // STRATA_METAL_F16 (function constant 25): the window's x also as half planes, after the float planes and S16:
 // [3][plane] halves - raw (IQ4_XS), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
+// STRATA_METAL_XPREP_OPT (function constant 29): bitmask of extra prepared planes to emit (default 0xFF = all):
+//   bit 0: fp32 plane 1 (Q2_0), bit 1: fp32 plane 2 (Q4_K/Q5_K), bit 2: fp32 plane 3 (Q6_K/Q3_K/Q2_K),
+//   bit 3: S16 per-16 sums, bit 4: half plane 0 (raw), bit 5: half plane 1 (Q2_0), bit 6: half plane 2 (K-quants).
 constant bool XH16 [[function_constant(25)]];
 constant bool xh16 = is_function_constant_defined(XH16) && XH16;
+constant uint XPREP_MASK [[function_constant(29)]];
+constant uint xpmask = is_function_constant_defined(XPREP_MASK) ? XPREP_MASK : 0xFFu;
 static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, float v) {
     device half* xh = (device half*)(xp + 4 * plane + plane / 16);
     const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
-    xh[idx] = half(v);
-    xh[plane + idx] = half(v * q2b[jj & 3]);
-    xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    if (xpmask & 16u) xh[idx] = half(v);
+    if (xpmask & 32u) xh[plane + idx] = half(v * q2b[jj & 3]);
+    if (xpmask & 64u) xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
 }
 #endif
 

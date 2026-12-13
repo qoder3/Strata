@@ -739,6 +739,17 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         std::fprintf(stderr, "strata metal stream: the arena's fill stopped after %.2f GB: macOS's free memory reached what it "
                              "keeps; %.2f GB of the arena (%zu slots) stay unused\n", filled / 1e9, retired_bytes / 1e9, nretired);
     arena_live_ = arena_bytes_ - retired_bytes;
+    pinned_cls_.assign(cls_.size(), 0);
+    if (!stopped && env_int("STRATA_METAL_PROMPT_STANDALONE", 0) != 0) {
+        for (size_t ci = 0; ci < cls_.size(); ++ci) {
+            int filled_in_cls = 0;
+            for (int l = 0; l < nl_; ++l)
+                if (lay_[(size_t) l].cls == (int) ci)
+                    for (int e = 0; e < ne_; ++e)
+                        if (!is_masked(l, e) && where_[(size_t) l * NE + e] >= 0) ++filled_in_cls;
+            if (filled_in_cls == cls_cap[ci] && cls_cap[ci] > 0) pinned_cls_[ci] = 1;
+        }
+    }
     fill_s_ = (now_ms() - t0) / 1e3;
     fill_bytes_ = bytes_read_.load();
     uint64_t pairs = 0;

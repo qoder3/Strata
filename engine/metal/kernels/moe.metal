@@ -229,7 +229,7 @@ kernel void moe_gu(device const uchar* W [[buffer(0)]], device const float* x [[
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    if (moe_probe != 1) {
+    if (moe_probe != 1 && !ctab) {
         load_tab<F>(tab, tid, SG * 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -296,8 +296,10 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const float* h 
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!ctab) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -401,8 +403,10 @@ kernel void moe_down_k(device const uchar* W [[buffer(0)]], device const float* 
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!ctab) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -472,6 +476,14 @@ GU_SET(T_TQK6) GU_SET(T_TQ2T)
 DN_SET(T_TQK7) DN_SET(T_TQ2T)
 
 #ifdef STRATA_METAL_F16   // window.cpp compiles it in only under STRATA_METAL_F16=1
+// STRATA_METAL_MOE_OPT (function constants 27, 28):
+//   MOE_H16_ONLY (27): skip dead FP32 h store in moe_gu16 when moe_down16 reads only h16.
+//   MOE_NE8      (28): handle ne = 5..8 in one weight pass (for NR <= 2) instead of looping k += 4 (2x DRAM read).
+constant bool MOE_H16_ONLY [[function_constant(27)]];
+constant bool moe_h16_only = is_function_constant_defined(MOE_H16_ONLY) && MOE_H16_ONLY;
+constant bool MOE_NE8 [[function_constant(28)]];
+constant bool moe_ne8 = is_function_constant_defined(MOE_NE8) && MOE_NE8;
+
 // ---- the fp16 path (STRATA_METAL_F16): x from the window's half plane, h also as half for the down
 template <int F, int LPR, int NR, int NE>
 static inline void gu_body16(device const uchar* g0, device const uchar* u0, device const half* x,
@@ -505,7 +517,7 @@ static inline void gu_body16(device const uchar* g0, device const uchar* u0, dev
             const float gv = lane_sum<LPR>(ag[r][t]), uv = lane_sum<LPR>(au[r][t]);
             const float hv = gv / (1.0f + exp(-gv)) * uv;
             if (li == 0) {
-                h[(c + t) * int(a.n_ff) + row0 + r] = hv;
+                if (!moe_h16_only) h[(c + t) * int(a.n_ff) + row0 + r] = hv;
                 // Exact 2^-6 prescale (zero mantissa loss) so massive SwiGLU activations (|hv| > 1000..40000)
                 // never overflow half(hv) or q*xs (|q| <= 27) inside unit_combine16 of moe_down16.
                 h16[(c + t) * int(a.n_ff) + row0 + r] = half(clamp(hv * 0.015625f, -65000.0f, 65000.0f));
@@ -544,12 +556,19 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
         case 3: gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
         case 4: gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab); break;
         default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4) gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-                else if (m == 3) gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-                else if (m == 2) gu_body16<F, LPR, NR, 2>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
-                else gu_body16<F, LPR, NR, 1>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+            if (moe_ne8 && NR <= 2 && ne <= 8) {
+                if (ne == 5) gu_body16<F, LPR, NR, 5>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab);
+                else if (ne == 6) gu_body16<F, LPR, NR, 6>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab);
+                else if (ne == 7) gu_body16<F, LPR, NR, 7>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab);
+                else gu_body16<F, LPR, NR, 8>(g0, u0, x, xs16, h, h16, etok, c, row0, li, a, tab);
+            } else {
+                for (int k = 0; k < ne; k += 4) {
+                    const int m = min(4, ne - k);
+                    if (m == 4) gu_body16<F, LPR, NR, 4>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                    else if (m == 3) gu_body16<F, LPR, NR, 3>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                    else if (m == 2) gu_body16<F, LPR, NR, 2>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                    else gu_body16<F, LPR, NR, 1>(g0, u0, x, xs16, h, h16, etok + k, c + k, row0, li, a, tab);
+                }
             }
     }
 }
@@ -607,12 +626,19 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
         case 3: dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c, row0, li, a, tab); break;
         case 4: dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c, row0, li, a, tab); break;
         default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4) dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 3) dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 2) dn_body16<F, LPR, NR, 2>(d0, h16, ye, plan, c + k, row0, li, a, tab);
-                else dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+            if (moe_ne8 && NR <= 2 && ne <= 8) {
+                if (ne == 5) dn_body16<F, LPR, NR, 5>(d0, h16, ye, plan, c, row0, li, a, tab);
+                else if (ne == 6) dn_body16<F, LPR, NR, 6>(d0, h16, ye, plan, c, row0, li, a, tab);
+                else if (ne == 7) dn_body16<F, LPR, NR, 7>(d0, h16, ye, plan, c, row0, li, a, tab);
+                else dn_body16<F, LPR, NR, 8>(d0, h16, ye, plan, c, row0, li, a, tab);
+            } else {
+                for (int k = 0; k < ne; k += 4) {
+                    const int m = min(4, ne - k);
+                    if (m == 4) dn_body16<F, LPR, NR, 4>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                    else if (m == 3) dn_body16<F, LPR, NR, 3>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                    else if (m == 2) dn_body16<F, LPR, NR, 2>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                    else dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a, tab);
+                }
             }
     }
 }

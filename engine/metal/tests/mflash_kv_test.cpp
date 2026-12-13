@@ -655,6 +655,47 @@ void test_swap_pool_policy() {
     check(pool.best(prompt, {}, false, 7).tokens == 0, "cvec isolation");
     check(pool.clear() == 3 && pool.size() == 0, "clear closes all fds");
 }
+
+void test_hot_identity_invariant() {
+    setenv("STRATA_METAL_KV_PACKED", "1", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", "1", 1);
+    setenv("STRATA_METAL_KV_WARM_RESTORE", "1", 1);
+    constexpr int layers = 2, max_cells = 16384, hot = 8192;
+    MFlashKv kv;
+    std::string err;
+    check(kv.init(layers, max_cells, hot, 16, 16, 4, "", err), "hot_id init");
+    std::vector<uint8_t> k[2], v[2], ks[2], vs[2];
+    for (int l = 0; l < layers; ++l) {
+        k[l].assign((size_t) hot * 16, 0);
+        v[l].assign((size_t) hot * 16, 0);
+        ks[l].assign((size_t) hot * 4, 0);
+        vs[l].assign((size_t) hot * 4, 0);
+        kv.bind_layer(l, k[l].data(), v[l].data(), ks[l].data(), vs[l].data());
+    }
+    check(!kv.all_hot_identity(layers, 16), "hot_id false before writes");
+    std::vector<int32_t> wmap(64);
+    for (int pos = 0; pos < 512; pos += 64) {
+        for (int l = 0; l < layers; ++l) kv.prepare_write(l, pos, 64, wmap.data());
+    }
+    check(kv.all_hot_identity(layers, 512), "hot_id true for contiguous prefix in hot pool");
+    check(!kv.all_hot_identity(layers, 520), "hot_id false past max_contig_blk");
+
+    // Overflow hot pool -> triggers eviction -> identity must become false!
+    for (int pos = 512; pos < hot + 256; pos += 64) {
+        for (int l = 0; l < layers; ++l) kv.prepare_write(l, pos, 64, wmap.data());
+    }
+    check(!kv.all_hot_identity(layers, 512), "hot_id false after eviction");
+    check(!kv.all_hot_identity(layers, hot + 64), "hot_id false past hot_cells");
+
+    // Reset + warm_range within hot pool restores identity cleanly
+    kv.reset_all(false);
+    for (int l = 0; l < layers; ++l) kv.warm_range(l, 1024);
+    check(kv.all_hot_identity(layers, 1024), "hot_id true after reset + warm_range <= hot");
+    kv.close();
+    unsetenv("STRATA_METAL_KV_PACKED");
+    unsetenv("STRATA_METAL_KV_SSD_CACHE");
+    unsetenv("STRATA_METAL_KV_WARM_RESTORE");
+}
 }  // namespace
 
 int main() {
@@ -711,5 +752,6 @@ int main() {
     test_zero_copy_swap(false);
     test_zero_copy_swap(true);
     test_swap_pool_policy();
+    test_hot_identity_invariant();
     std::puts("MFlashKV host parity PASS");
 }

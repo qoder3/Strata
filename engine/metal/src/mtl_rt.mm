@@ -1,11 +1,13 @@
 // metal/src/mtl_rt.mm - see mtl_rt.h.  Built with ARC (-fobjc-arc).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #include "mtl_rt.h"
 #include "resource_path.h"
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 namespace mtl {
 
@@ -37,11 +40,48 @@ std::string read_file(const std::string& path) {
     return ss.str();
 }
 
+struct LibCache {
+    id<MTLBinaryArchive> archive = nil;
+    std::string archive_path;
+    std::string keys_path;
+    std::unordered_set<std::string> keys;
+    bool dirty = false;
+    uint32_t hits = 0;
+    uint32_t misses = 0;
+};
+
+static std::string metal_cache_dir() {
+    const char* e = std::getenv("STRATA_METAL_CACHE");
+    if (e && *e) {
+        const std::string s(e);
+        if (s == "0" || s == "off" || s == "false") return {};
+        if (s != "1" && s != "on" && s != "true") return s;
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::string(home) + "/Library/Caches/strata-metal";
+    return "/tmp/strata-metal-cache";
+}
+
+static std::string sha256_hex16(const std::string& data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), (CC_LONG)data.size(), digest);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (int i = 0; i < 16; ++i) {
+        out.push_back(hex[digest[i] >> 4]);
+        out.push_back(hex[digest[i] & 15]);
+    }
+    return out;
+}
+
 struct Context::Impl {
     id<MTLDevice> dev;
     id<MTLCommandQueue> q;
     id<MTLCommandQueue> q2 = nil;   // run_graph_async's queue
     std::vector<id<MTLLibrary>> libs;
+    std::vector<LibCache> lib_caches;
+    std::string cache_dir;
     id<MTLSharedEvent> ev = nil;       // run_graph_seg: GPU -> CPU signals ONLY
     id<MTLSharedEvent> ev_cpu = nil;   // run_graph_seg: CPU -> GPU releases ONLY (separate event prevents GPU signal / CPU set race!)
     uint64_t ev_v = 0;
@@ -172,6 +212,17 @@ Context::Context() : impl_(new Impl) {
         std::exit(2);
     }
     impl_->q = [impl_->dev newCommandQueue];
+    impl_->cache_dir = metal_cache_dir();
+    if (!impl_->cache_dir.empty()) {
+        @autoreleasepool {
+            NSError* err = nil;
+            BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:impl_->cache_dir.c_str()]
+                                                withIntermediateDirectories:YES
+                                                                 attributes:nil
+                                                                      error:&err];
+            if (!ok) impl_->cache_dir.clear();
+        }
+    }
     impl_->touch();
     impl_->start_keepalive();
     // env, then <exe dir>/metal/ (a component package), then the compiled-in source-tree path
@@ -356,6 +407,38 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         return -1;
     }
     impl_->libs.push_back(lib);
+    LibCache lc;
+    if (!impl_->cache_dir.empty()) {
+        @autoreleasepool {
+            std::string key_in;
+            key_in.reserve(src.size() + 256);
+            key_in += [[impl_->dev name] UTF8String];
+            key_in.push_back('\n');
+            key_in += [[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String];
+            key_in.push_back('\n');
+            key_in += fast_math ? "fast\n" : "safe\n";
+            key_in += src;
+            const std::string h = sha256_hex16(key_in);
+            lc.archive_path = impl_->cache_dir + "/" + h + ".metallib.archive";
+            lc.keys_path = impl_->cache_dir + "/" + h + ".keys";
+            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+            struct stat st{};
+            const bool exists = (::stat(lc.archive_path.c_str(), &st) == 0 && st.st_size > 0);
+            if (exists) ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:lc.archive_path.c_str()]];
+            NSError* aerr = nil;
+            lc.archive = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            if (!lc.archive && exists) {
+                ad.url = nil;
+                lc.archive = [impl_->dev newBinaryArchiveWithDescriptor:ad error:&aerr];
+            } else if (lc.archive && exists) {
+                std::ifstream kf(lc.keys_path);
+                std::string line;
+                while (std::getline(kf, line))
+                    if (!line.empty()) lc.keys.insert(line);
+            }
+        }
+    }
+    impl_->lib_caches.push_back(std::move(lc));
     return (int)impl_->libs.size() - 1;
 }
 
@@ -389,6 +472,18 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
     d.computeFunction = f;
     d.supportIndirectCommandBuffers = YES;
+    std::string pkey = fn;
+    if (!c.vals.empty()) {
+        pkey += "{";
+        for (size_t i = 0; i < c.vals.size(); ++i)
+            pkey += (i ? "," : "") + std::to_string(c.vals[i].index) + "=" + std::to_string((int)c.vals[i].v);
+        pkey += "}";
+    }
+    LibCache* lc = (lib >= 0 && (size_t)lib < impl_->lib_caches.size() && impl_->lib_caches[lib].archive != nil)
+                       ? &impl_->lib_caches[lib]
+                       : nullptr;
+    const bool cached_hit = lc && lc->keys.count(pkey) > 0;
+    if (lc) d.binaryArchives = @[lc->archive];
     id<MTLComputePipelineState> ps = [impl_->dev newComputePipelineStateWithDescriptor:d
                                                                                options:MTLPipelineOptionNone
                                                                             reflection:nil
@@ -396,6 +491,18 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     if (!ps) {
         std::fprintf(stderr, "mtl: pipeline %s: %s\n", fn.c_str(), [[err localizedDescription] UTF8String]);
         std::exit(3);
+    }
+    if (lc) {
+        if (cached_hit) {
+            ++lc->hits;
+        } else {
+            NSError* aerr = nil;
+            if ([lc->archive addComputePipelineFunctionsWithDescriptor:d error:&aerr]) {
+                lc->keys.insert(pkey);
+                lc->dirty = true;
+            }
+            ++lc->misses;
+        }
     }
     Pipeline p;
     p.handle = (__bridge_retained void*)ps;
@@ -406,15 +513,42 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     }
     p.simd_width = (int)ps.threadExecutionWidth;
     p.static_tg_mem = (int)ps.staticThreadgroupMemoryLength;
-    p.name = fn;
-    if (!c.vals.empty()) {
-        p.name += "{";
-        for (size_t i = 0; i < c.vals.size(); ++i)
-            p.name += (i ? "," : "") + std::to_string(c.vals[i].index) + "=" + std::to_string((int)c.vals[i].v);
-        p.name += "}";
-    }
+    p.name = std::move(pkey);
     g_device_name = [[impl_->dev name] UTF8String];
     return p;
+}
+
+void Context::flush_cache() {
+    if (impl_->cache_dir.empty()) return;
+    uint32_t saved = 0, hits = 0, misses = 0;
+    @autoreleasepool {
+        for (auto& lc : impl_->lib_caches) {
+            hits += lc.hits;
+            misses += lc.misses;
+            if (!lc.dirty || lc.archive == nil) continue;
+            const std::string tmp_a = lc.archive_path + ".tmp";
+            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_a.c_str()]];
+            NSError* err = nil;
+            if ([lc.archive serializeToURL:url error:&err]) {
+                std::rename(tmp_a.c_str(), lc.archive_path.c_str());
+                const std::string tmp_k = lc.keys_path + ".tmp";
+                if (std::FILE* kf = std::fopen(tmp_k.c_str(), "wb")) {
+                    for (const auto& k : lc.keys) {
+                        std::fwrite(k.data(), 1, k.size(), kf);
+                        std::fputc('\n', kf);
+                    }
+                    std::fclose(kf);
+                    std::rename(tmp_k.c_str(), lc.keys_path.c_str());
+                }
+                lc.dirty = false;
+                ++saved;
+            }
+        }
+    }
+    if (saved > 0 || (hits > 0 && std::getenv("STRATA_METAL_PROFILE"))) {
+        std::fprintf(stderr, "mtl: binary archive cache (%s): %u hits, %u misses, %u archives saved\n",
+                     impl_->cache_dir.c_str(), hits, misses, saved);
+    }
 }
 
 void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
@@ -605,8 +739,9 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
     }
 }
 
-static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d, id<MTLComputePipelineState> __strong & cur_pso) {
-    require_fit(*d.p, d.tg[0] * d.tg[1] * d.tg[2], "flat-dispatch");
+static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
+                        id<MTLComputePipelineState> __strong & cur_pso,
+                        id<MTLBuffer> __unsafe_unretained * cur_buf, size_t* cur_off) {
     id<MTLComputePipelineState> next_pso = P(d.p);
     if (next_pso != cur_pso) {
         [enc setComputePipelineState:next_pso];
@@ -617,9 +752,14 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
         if (a.buf) {
             size_t o;
             id<MTLBuffer> mb = BO(*a.buf, a.off, o);
-            [enc setBuffer:mb offset:o atIndex:i];
+            if (cur_buf[i] != mb || cur_off[i] != o) {
+                [enc setBuffer:mb offset:o atIndex:i];
+                cur_buf[i] = mb;
+                cur_off[i] = o;
+            }
         } else {
             [enc setBytes:a.val length:a.val_len atIndex:i];
+            cur_buf[i] = nil;
         }
     }
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
@@ -634,15 +774,18 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
 
 double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     if (!ds || count == 0) return 0.0;
+    seg_tm_.n_dis_plain += count;
     static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         id<MTLComputePipelineState> cur_pso = nil;
+        id<MTLBuffer> __unsafe_unretained cur_buf[FlatDispatch::kMaxArgs] = {};
+        size_t cur_off[FlatDispatch::kMaxArgs] = {};
         for (size_t i = 0; i < count; ++i) {
             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            encode_flat(enc, ds[i], cur_pso);
+            encode_flat(enc, ds[i], cur_pso, cur_buf, cur_off);
         }
         [enc endEncoding];
         [cb commit];
@@ -947,6 +1090,7 @@ void Context::reset_fill_stats() {
 }
 
 Context::~Context() {
+    flush_cache();
     // the filler first: its thread uses a queue and buffers that must outlive it (see set_seg_fill)
     if (fill_ != nullptr) {
         {

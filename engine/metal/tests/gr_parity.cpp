@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     const int grd_rs = (grd_sg / grd_ks) * grd_nr;
     const bool upl1 = q8 && std::getenv("GR_UP_L1") != nullptr;
     const bool f16 = std::getenv("GR_F16") != nullptr;
+    const int gr_mma = std::getenv("GR_MMA") ? std::atoi(std::getenv("GR_MMA")) : 0;
     mtl::Buffer R = cx.alloc(4 * MAXT * NIN), R0 = cx.alloc(4 * MAXT * NIN), bo = cx.alloc(4 * MAXT * N),
                 inj = cx.alloc(4 * MAXT * HC), xn = cx.alloc(4 * MAXT * NIN), lo = cx.alloc(4 * MAXT * LR),
                 injo = cx.alloc(4 * MAXT * HC),
@@ -90,9 +91,15 @@ int main(int argc, char** argv) {
     for (int nt : ntoks) {
         mtl::Constants c = mtl::Constants().i(1, nt);
         if (f16) c.b(25, true);
+        const std::string dn_name = (q8 && !injf && gr_mma > 0)
+            ? (gr_mma == 4 ? "gr_down_mma_q8f32_8" : (gr_mma == 3 ? "gr_down_mma_q8f32_4" : (gr_mma == 2 ? "gr_down_mma_q8_8" : "gr_down_mma_q8_4")))
+            : (std::string(q8 ? (injf ? "gr_down_q8f_" : "gr_down_q8_") : (injf ? "gr_down_bf16f_" : "gr_down_")) + grd);
+        const std::string up_name = (q8 && gr_mma > 0)
+            ? ((gr_mma == 3 || gr_mma == 4) ? "gr_up_mma_q8f32" : "gr_up_mma_q8")
+            : (upl1 ? "gr_up_q8_l1" : (q8 ? "gr_up_q8" : "gr_up"));
         mtl::Pipeline pn = cx.pipeline(lib, "gr_norm"),
-                      pd = cx.pipeline(lib, std::string(q8 ? (injf ? "gr_down_q8f_" : "gr_down_q8_") : (injf ? "gr_down_bf16f_" : "gr_down_")) + grd, c),
-                      pu = cx.pipeline(lib, upl1 ? "gr_up_q8_l1" : (q8 ? "gr_up_q8" : "gr_up"), c);
+                      pd = cx.pipeline(lib, dn_name, c),
+                      pu = cx.pipeline(lib, up_name, c);
         for (int apply = 0; apply < 2; ++apply) {
             GrArgs a{N, HC, LR, (uint32_t)nt, (uint32_t)apply, 1e-6f};
             std::memcpy(R.ptr, R0.ptr, R.bytes);
@@ -113,8 +120,13 @@ int main(int argc, char** argv) {
                     e.p = &pd;
                     e.args = {mtl::Arg::B(W, o), mtl::Arg::B(W, o + wd_bytes), mtl::Arg::B(xn), mtl::Arg::B(lo),
                               mtl::Arg::B(injo), mtl::Arg::V(a)};
-                    e.grid[0] = (LR + HC + grd_rs - 1) / grd_rs;   // RS = SG / KS rows per threadgroup
-                    e.tg[0] = 32 * grd_sg;
+                    if (q8 && !injf && gr_mma > 0) {
+                        e.grid[0] = (LR + HC + 7) / 8;
+                        e.tg[0] = ((gr_mma == 2 || gr_mma == 4) ? 8 : 4) * 32;
+                    } else {
+                        e.grid[0] = (LR + HC + grd_rs - 1) / grd_rs;   // RS = SG / KS rows per threadgroup
+                        e.tg[0] = 32 * grd_sg;
+                    }
                     ds.push_back(e);
                 }
                 if (which & 4) {
@@ -123,7 +135,7 @@ int main(int argc, char** argv) {
                     f.args = {mtl::Arg::B(W, o + wd_bytes + wi_bytes), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(xp),
                               mtl::Arg::V(a)};
                     f.grid[0] = N / 16;
-                    f.tg[0] = upl1 ? 64 : 256;
+                    f.tg[0] = (upl1 && gr_mma == 0) ? 64 : 256;
                     ds.push_back(f);
                 }
             };

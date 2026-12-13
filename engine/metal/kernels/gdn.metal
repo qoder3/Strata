@@ -19,12 +19,14 @@
 // [3][plane] halves - raw (IQ4_XS), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
 constant bool XH16 [[function_constant(25)]];
 constant bool xh16 = is_function_constant_defined(XH16) && XH16;
+constant uint XPREP_MASK [[function_constant(29)]];
+constant uint xpmask = is_function_constant_defined(XPREP_MASK) ? XPREP_MASK : 0xFFu;
 static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, float v) {
     device half* xh = (device half*)(xp + 4 * plane + plane / 16);
     const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
-    xh[idx] = half(v);
-    xh[plane + idx] = half(v * q2b[jj & 3]);
-    xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    if (xpmask & 16u) xh[idx] = half(v);
+    if (xpmask & 32u) xh[plane + idx] = half(v * q2b[jj & 3]);
+    if (xpmask & 64u) xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
 }
 #endif
 
@@ -171,11 +173,11 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
                 const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
                 device float* raw = y + tr * hv * S + h * S + j;
                 const int jj = j & 15;
-                raw[a.plane] = yv * q2s[jj & 7];
-                raw[2 * a.plane] = yv * p4s[jj & 3];
-                raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
-                if (xh16) put_x16(y, a.plane, t * hv * S + h * S + j, jj, yv);
-                ys[j] = yv;
+                if (xpmask & 1u) raw[a.plane] = yv * q2s[jj & 7];
+                if (xpmask & 2u) raw[2 * a.plane] = yv * p4s[jj & 3];
+                if (xpmask & 4u) raw[3 * a.plane] = (jj & 1) ? yv * 0.00390625f : yv;
+                if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(y, a.plane, t * hv * S + h * S + j, jj, yv);
+                if (xpmask & 8u) ys[j] = yv;
             }
         }
         if (t + 1 == commit_at) {
@@ -188,8 +190,8 @@ kernel void gdn_step_t(device float* state [[buffer(0)]], device float* hist [[b
             if (ch >= 0 && (tid >= 256 || h < int(a.h_k)))
                 for (int k = 0; k < 3; ++k) hist_out[ch * 3 + k] = hst[k];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (a.plane && ib == 0 && (j & 15) == 0) {
+        if ((xpmask & 8u) || t + 1 < GDN_NTOK) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((xpmask & 8u) && a.plane && ib == 0 && (j & 15) == 0) {
             float s0 = 0.0f, s1 = 0.0f;
             for (int k = 0; k < 16; k += 2) { s0 += ys[j + k]; s1 += ys[j + k + 1]; }
             y[4 * a.plane + tr * (hv * S / 16) + (h * S + j) / 16] = s0 + s1;

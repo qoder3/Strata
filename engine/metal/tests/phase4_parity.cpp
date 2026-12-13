@@ -272,6 +272,93 @@ void test_suffix_override_predicate() {
     check(triggers(0.95f, 0.55f, 1, 10, 10), "suffix_override: matching first token still allowed");
 }
 
+// ---- 5. Fused shexp_gu_swiglu_q8_f16 GPU parity (raw fp32 + half plane 0) ----
+void test_shexp_fused_swiglu_q8(mtl::Context& cx) {
+    const int lib = cx.compile({"quant.metal", "units.metal", "gemv.metal", "mma.metal"}, "#define STRATA_METAL_F16 1\n");
+    check(lib >= 0, "shexp_fused: compile mma.metal with STRATA_METAL_F16");
+    if (lib < 0) return;
+
+    constexpr uint32_t N_IN = 256, N_FF = 64, MAXT = 8;
+    constexpr uint32_t RB = (N_IN / 32) * 34; // Q8_0 row bytes
+    const size_t mat_bytes = (size_t) N_FF * RB;
+    auto w_buf = cx.alloc(mat_bytes * 2);
+    auto xh_buf = cx.alloc((size_t) MAXT * N_IN * sizeof(uint16_t));
+    const size_t plane_f = (size_t) MAXT * N_FF;
+    const size_t xp_bytes = (4 * plane_f + plane_f / 16) * sizeof(float) + 3 * plane_f * sizeof(uint16_t);
+    auto xp_buf = cx.alloc(xp_bytes);
+
+    std::mt19937 rng(20261214);
+    std::uniform_int_distribution<int> qd(-120, 120);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    std::vector<float> wg_ref((size_t) N_FF * N_IN), wu_ref((size_t) N_FF * N_IN);
+    auto fill_q8 = [&](uint8_t* dst, std::vector<float>& ref_out) {
+        for (uint32_t r = 0; r < N_FF; ++r) {
+            for (uint32_t b = 0; b < N_IN / 32; ++b) {
+                uint8_t* blk = dst + (size_t) r * RB + (size_t) b * 34;
+                const __fp16 dh = (__fp16) (0.01f + 0.002f * float((r + b) % 7));
+                std::memcpy(blk, &dh, 2);
+                const float d = (float) dh;
+                for (int j = 0; j < 32; ++j) {
+                    const int8_t q = (int8_t) qd(rng);
+                    blk[2 + j] = (uint8_t) q;
+                    ref_out[(size_t) r * N_IN + b * 32 + j] = d * (float) q;
+                }
+            }
+        }
+    };
+    fill_q8(w_buf.as<uint8_t>(), wg_ref);
+    fill_q8(w_buf.as<uint8_t>() + mat_bytes, wu_ref);
+
+    auto* xh = (__fp16*) xh_buf.ptr;
+    for (size_t i = 0; i < (size_t) MAXT * N_IN; ++i) xh[i] = (__fp16) nd(rng);
+
+    struct ShexpGuArgs {
+        uint64_t wg_off, wu_off;
+        uint32_t n_in, n_ff, row_bytes, x_stride, max_t, pad;
+    };
+    for (int ntok : {1, 4, 8}) {
+        std::memset(xp_buf.ptr, 0, xp_bytes);
+        const mtl::Pipeline p = cx.pipeline(lib, "shexp_gu_swiglu_q8_f16",
+                                            mtl::Constants{}.i(4, ntok).b(25, true).u(29, 16u));
+        ShexpGuArgs sa{0, mat_bytes, N_IN, N_FF, RB, N_IN, MAXT, 0u};
+        mtl::Dispatch d{};
+        d.p = &p;
+        d.args = {mtl::Arg::B(w_buf), mtl::Arg::B(xh_buf), mtl::Arg::B(xp_buf), mtl::Arg::V(sa)};
+        d.grid[0] = (N_FF + 7) / 8;
+        d.tg[0] = 128;
+        cx.run_graph({d});
+
+        const float* out_f = xp_buf.as<float>();
+        const __fp16* out_h = (const __fp16*) (out_f + 4 * plane_f + plane_f / 16);
+        double se_f = 0.0, se_h = 0.0, sr = 0.0;
+        for (int t = 0; t < ntok; ++t) {
+            for (uint32_t r = 0; r < N_FF; ++r) {
+                double g = 0.0, u = 0.0;
+                for (uint32_t k = 0; k < N_IN; ++k) {
+                    const double xv = (double) (float) xh[(size_t) t * N_IN + k];
+                    g += (double) wg_ref[(size_t) r * N_IN + k] * xv;
+                    u += (double) wu_ref[(size_t) r * N_IN + k] * xv;
+                }
+                const double hr = (g / (1.0 + std::exp(-g))) * u;
+                const size_t idx = (size_t) t * N_FF + r;
+                const double ef = (double) out_f[idx] - hr;
+                const double eh = (double) (float) out_h[idx] - hr;
+                se_f += ef * ef;
+                se_h += eh * eh;
+                sr += hr * hr;
+            }
+        }
+        const double rf = std::sqrt(se_f / std::max(sr, 1e-12));
+        const double rh = std::sqrt(se_h / std::max(sr, 1e-12));
+        char msg[128];
+        std::snprintf(msg, sizeof msg, "shexp_fused: NTOK=%d rel_L2_f32=%.2e rel_L2_f16=%.2e (< 2e-3)", ntok, rf, rh);
+        check(rf < 2e-3 && rh < 2e-3, msg);
+    }
+    cx.free(w_buf);
+    cx.free(xh_buf);
+    cx.free(xp_buf);
+}
 }  // namespace
 
 int main() {
@@ -280,6 +367,7 @@ int main() {
     test_router_bf16_gemv16(cx);
     test_think_age_and_cd_ramp();
     test_suffix_override_predicate();
+    test_shexp_fused_swiglu_q8(cx);
     std::printf("phase4_parity: %s (%d failures)\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

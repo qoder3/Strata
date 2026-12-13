@@ -130,3 +130,6 @@ _tmp_audit/
 
 # downloaded Apple metal-cpp headers (created by presets/qwen4-looped-metal/setup.sh)
 /metal-cpp-dl/
+
+# built macOS menu bar bundle (macos_menubar/build.sh)
+/macos_menubar/StrataBar.app/

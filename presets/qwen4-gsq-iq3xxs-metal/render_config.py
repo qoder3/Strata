@@ -233,6 +233,10 @@ def main() -> int:
         "STRATA_METAL_WIRE_ARENA": "1",
         "STRATA_METAL_PREFETCH": "0",
         "STRATA_METAL_SPLIT_MOE": "1",
+        "STRATA_METAL_CUT_SKIP": "1",
+        "STRATA_METAL_ROUTER_BF16": "1",
+        "STRATA_METAL_HC_MMA": "2",
+        "STRATA_METAL_DENSE_MMA": "1",
         "STRATA_METAL_F16": "1",
         "STRATA_METAL_SEG_FILL": "cut",
         "STRATA_METAL_PROMPT_STANDALONE": "1",
@@ -250,6 +254,7 @@ def main() -> int:
         env["STRATA_METAL_KV_READ_GAP"] = "6"
         env["STRATA_METAL_KV_SWAP_SLOTS"] = "3"
         env["STRATA_METAL_KV_PIPE"] = "1"
+        env["STRATA_METAL_KV_HOT_NOCUT"] = "1"
     if profile.is_file() or args.profile:
         env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)
     if loop_passes > 1 and not args.no_adaptive:

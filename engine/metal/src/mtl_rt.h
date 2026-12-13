@@ -71,7 +71,7 @@ struct FlatArg {
     const Buffer* buf = nullptr;
     size_t off = 0;
     uint8_t val_len = 0;
-    uint8_t val[64]{};
+    uint8_t val[128]{};
 
     static FlatArg B(const Buffer& b, size_t off = 0) noexcept {
         FlatArg a;
@@ -80,7 +80,7 @@ struct FlatArg {
         return a;
     }
     template <class T> static FlatArg V(const T& v) noexcept {
-        static_assert(sizeof(T) <= sizeof(val), "FlatArg inline value exceeds 64 bytes");
+        static_assert(sizeof(T) <= sizeof(val), "FlatArg inline value exceeds 128 bytes");
         FlatArg a;
         a.val_len = (uint8_t)sizeof(T);
         std::memcpy(a.val, &v, sizeof(T));
@@ -100,8 +100,9 @@ struct FlatArg {
 };
 
 struct FlatDispatch {
+    static constexpr size_t kMaxArgs = 24;
     const Pipeline* p = nullptr;
-    FlatArg args[16]{};
+    FlatArg args[kMaxArgs]{};
     uint8_t n_args = 0;
     uint32_t grid[3] = {1, 1, 1};
     uint32_t tg[3] = {32, 1, 1};
@@ -111,7 +112,7 @@ struct FlatDispatch {
     bool barrier = true;
 
     void push_arg(const FlatArg& a) noexcept {
-        if (n_args < 16) args[n_args++] = a;
+        if (n_args < kMaxArgs) args[n_args++] = a;
     }
 };
 
@@ -145,6 +146,8 @@ public:
     Buffer alloc_untracked(size_t bytes);
     // Opt-in zero-malloc concurrent command-buffer submission over a flat dispatch tape.
     double run_graph_flat(const FlatDispatch* ds, size_t count);
+    // Persist any dirty MTLBinaryArchive shader caches to disk (enabled by default; STRATA_METAL_CACHE=0 disables).
+    void flush_cache();
     // Zero-copy weights: the GPU address of host memory [p, p + bytes) (file-backed pages of the model, RAM slots) through a
     // no-copy buffer over the pages it spans, made resident.  0: not mappable (the cap on buffers is reached, or the pages are not
     // ours).  The first dispatch that reads cold pages waits for them (the buffer is wired on use).

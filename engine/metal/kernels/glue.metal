@@ -31,16 +31,18 @@ kernel void swiglu_prep(device const float* g [[buffer(0)]], device const float*
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
     device float* raw = xp + t * a.n + d;
     raw[0] = h;
-    raw[plane] = h * q2s[j & 7];
-    raw[2 * plane] = h * p4s[j & 3];
-    raw[3 * plane] = (j & 1) ? h * 0.00390625f : h;
-    if (xh16) put_x16(xp, plane, t * a.n + d, j, h);
-    v[j] = h;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (j == 0) {
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int k = 0; k < 16; k += 2) { s0 += v[k]; s1 += v[k + 1]; }
-        xp[4 * plane + t * (a.n / 16) + tg.x] = s0 + s1;
+    if (xpmask & 1u) raw[plane] = h * q2s[j & 7];
+    if (xpmask & 2u) raw[2 * plane] = h * p4s[j & 3];
+    if (xpmask & 4u) raw[3 * plane] = (j & 1) ? h * 0.00390625f : h;
+    if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(xp, plane, t * a.n + d, j, h);
+    if (xpmask & 8u) {
+        v[j] = h;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (j == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += v[k]; s1 += v[k + 1]; }
+            xp[4 * plane + t * (a.n / 16) + tg.x] = s0 + s1;
+        }
     }
 }
 

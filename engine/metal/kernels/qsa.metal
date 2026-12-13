@@ -54,12 +54,14 @@
 // [3][plane] halves - raw (IQ4_XS), x * 4^-(i % 4) (Q2_0), x * 2^-8 at odd i (the K-quants); idx = t * n + d, jj = d % 16
 constant bool XH16 [[function_constant(25)]];
 constant bool xh16 = is_function_constant_defined(XH16) && XH16;
+constant uint XPREP_MASK [[function_constant(29)]];
+constant uint xpmask = is_function_constant_defined(XPREP_MASK) ? XPREP_MASK : 0xFFu;
 static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, float v) {
     device half* xh = (device half*)(xp + 4 * plane + plane / 16);
     const float q2b[4] = {1.0f, 0.25f, 0.0625f, 0.015625f};
-    xh[idx] = half(v);
-    xh[plane + idx] = half(v * q2b[jj & 3]);
-    xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
+    if (xpmask & 16u) xh[idx] = half(v);
+    if (xpmask & 32u) xh[plane + idx] = half(v * q2b[jj & 3]);
+    if (xpmask & 64u) xh[2 * plane + idx] = half((jj & 1) ? v * 0.00390625f : v);
 }
 #endif
 
@@ -585,16 +587,18 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
     device float* raw = xp + uint(t) * n + d;
     raw[0] = y;
-    raw[plane] = y * q2s[j & 7];
-    raw[2 * plane] = y * p4s[j & 3];
-    raw[3 * plane] = (j & 1) ? y * 0.00390625f : y;
-    if (xh16) put_x16(xp, plane, uint(t) * n + d, j, y);
-    msum[tid] = y;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (j == 0) {
-        float s0 = 0.0f, s1 = 0.0f;
-        for (int k = 0; k < 16; k += 2) { s0 += msum[tid + k]; s1 += msum[tid + k + 1]; }
-        xp[4 * plane + uint(t) * (n / 16) + d / 16] = s0 + s1;
+    if (xpmask & 1u) raw[plane] = y * q2s[j & 7];
+    if (xpmask & 2u) raw[2 * plane] = y * p4s[j & 3];
+    if (xpmask & 4u) raw[3 * plane] = (j & 1) ? y * 0.00390625f : y;
+    if (xh16 && (xpmask & (16u | 32u | 64u))) put_x16(xp, plane, uint(t) * n + d, j, y);
+    if (xpmask & 8u) {
+        msum[tid] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (j == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[tid + k]; s1 += msum[tid + k + 1]; }
+            xp[4 * plane + uint(t) * (n / 16) + d / 16] = s0 + s1;
+        }
     }
 }
 
