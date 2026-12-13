@@ -47,9 +47,9 @@ def default_prompt_chunk(ram_gib: float, mode: str, max_context: int) -> str:
 
 def default_spill_mib(ram_gib: float, max_context: int) -> int:
     if max_context >= 1048576:
-        return 16384
+        return 32768
     if max_context >= 524288:
-        return 12288
+        return 24576
     return 12288 if ram_gib >= 44 else 6144
 
 
@@ -248,6 +248,7 @@ def main() -> int:
         env["STRATA_METAL_KV_SSD_CACHE"] = "1"
         env["STRATA_METAL_KV_PACKED"] = "1"
         env["STRATA_METAL_KV_READ_GAP"] = "6"
+        env["STRATA_METAL_KV_SWAP_SLOTS"] = "3"
         env["STRATA_METAL_KV_PIPE"] = "1"
     if profile.is_file() or args.profile:
         env["STRATA_METAL_EXPERT_PROFILE"] = str(profile)

@@ -40508,6 +40508,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_SWAP_SLOTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/mflash_swap.h",
+     "line": 225,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "3",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Number of detached zero-copy MFlashKV backing slots (0..8, default 3) kept for instant multi-chat switching without full .session K/V rewrites, while protecting >=8K conversations from eviction by short side-requests. Set to 0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KV_V4",
    "backends": [
     "metal"
@@ -42630,6 +42663,39 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "Write routing statistics for expert analysis.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_REQ_STATS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 5650,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "HEAD",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "metal/engine",
+   "note": "Print compact per-request Metal delta telemetry (ExpertStream arena hit rate/misses/wait, MFlashKV delta misses/read/resolve/warm/swap, Cut-2 skips, dyn-T2 demotions, ACE pruning) after each served request. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": ""
   },

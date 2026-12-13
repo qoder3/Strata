@@ -20,6 +20,7 @@
 #include "ple_conv_kw.h"
 #include "stream.h"
 #include "mflash_kv.h"
+#include "mflash_swap.h"
 #include "geo.h"
 #include "msl_libs.h"
 #include "loop_vhead.h"
@@ -33,6 +34,7 @@
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -293,6 +295,29 @@ public:
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
     bool kv_ssd_on() const { return kv_ssd_ != nullptr; }
+    bool kv_swap_enabled() const { return kv_ssd_ != nullptr && swap_pool_.enabled() && !bigs_ok_; }
+    size_t kv_swap_size() const { return swap_pool_.size(); }
+    size_t kv_swap_clear() { return swap_pool_.clear(); }
+    MFlashSwapMatch kv_swap_best(const std::vector<int64_t>& ids,
+                                 const std::vector<strata::core::ConversationImageKey>& imgs,
+                                 bool cvec, uint64_t loop_key) const {
+        return kv_swap_enabled() ? swap_pool_.best(ids, imgs, cvec, loop_key) : MFlashSwapMatch{};
+    }
+    using SwapSpillFn = std::function<void(strata::core::SavedConversation&&,
+                                           std::vector<strata::core::SessionKvSource>&&,
+                                           uint64_t, const char*)>;
+    bool kv_swap_park(const strata::core::ConversationView& view, const strata::core::ModelGeometry& g,
+                      const strata::core::SessionState& ss, const SwapSpillFn& on_evict_spill,
+                      std::vector<size_t>* dropped_superseded, std::string& err, double* ms_out = nullptr);
+    bool kv_swap_restore(uint64_t serial, int64_t restore_upto, bool restore_live, bool borrow_only,
+                         const strata::core::ModelGeometry& g, strata::core::SessionState& ss,
+                         const strata::core::ConversationView* outgoing_view, const SwapSpillFn& on_evict_spill,
+                         std::vector<int32_t>& live_out,
+                         std::vector<strata::core::ConversationImageKey>& imgs_out,
+                         std::vector<strata::core::ConversationCheckpoint>& checks_out,
+                         bool& cvec_out, uint64_t& loop_key_out, std::string& err, double* ms_out = nullptr);
+    void kv_swap_flush_to_spill(const strata::core::ModelGeometry& g, const strata::core::SessionState& ss,
+                                const SwapSpillFn& on_spill);
     void set_prefill_t1(bool on) { prefill_t1_now_ = on && lp_ != nullptr && active_loop_passes() > 1; }
     bool loop_prefill_t1_cfg(int64_t& tail) const { tail = loop_prefill_tail_; return loop_prefill_t1_ && lp_ != nullptr && active_loop_passes() > 1; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
@@ -458,6 +483,7 @@ private:
     bool loop_dyn_t2_want(int64_t pos0);
     void loop_dyn_t2_update(int Tn, int64_t pos0);
     void loop_dyn_t2_report(FILE* f) const;
+    void loop_dyn_t2_counts(int64_t& dem, int64_t& tot, int64_t& mid) const;
     void loop_prompt_run(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& Rbuf, int nT,
                          const std::function<void(int)>& run_layer,
                          const std::function<void(int)>& materialize, bool& pending);
@@ -590,6 +616,7 @@ private:
     bool loop_share_qids_ = false; // STRATA_METAL_LOOP_SHARE_QIDS=1: reuse pass-0 resolved qids on pass 1..T-1
     mtl::Buffer qids_core_; // [4][MAXT][G_BUD] int32: pass-0 selected/resolved block IDs for core QSA layers
     std::unique_ptr<MFlashKv> kv_ssd_; // MFlashKV SSD-tiered QSA KV (STRATA_METAL_KV_SSD=1)
+    MFlashSwapPool swap_pool_;         // Zero-copy detached MFlashKV backing pool (STRATA_METAL_KV_SWAP_SLOTS)
     mtl::Buffer kv_wmap_, kv_wmap_pg_;
     int64_t kv_pos0_ = 0;
     bool kv_sel_ = true;
@@ -706,6 +733,17 @@ private:
     int loop_ace_min_pass_ = 2;            // STRATA_METAL_LOOP_ACE_MIN_PASS=p (default 2 = pass 2 only; 1 = pass 1..2; 0 = all)
     int loop_ace_min_k_ = 4;               // STRATA_METAL_LOOP_ACE_MIN_K=k (default 4)
     uint64_t ace_skipped_ = 0, ace_total_ = 0;
+    struct ReqTelemetryPrev {
+        uint64_t ar_hits = 0, ar_misses = 0, ar_pre_hits = 0, ar_p_misses = 0, ar_p_lookups = 0, ar_read_bytes = 0;
+        double ar_wait_ms = 0.0, ar_p_wait_ms = 0.0;
+        uint64_t kv_hits = 0, kv_misses = 0, kv_read_bytes = 0, kv_write_bytes = 0;
+        uint64_t kv_swap_out = 0, kv_swap_in = 0;
+        double kv_resolve_ms = 0.0, kv_warm_ms = 0.0, kv_snap_rd_ms = 0.0, kv_snap_wr_ms = 0.0;
+        double kv_swap_out_ms = 0.0, kv_swap_in_ms = 0.0;
+        uint64_t cut_skip = 0, cut_tot = 0;
+        uint64_t ace_skip = 0, ace_tot = 0;
+        int64_t dyn_t2_dem = 0, dyn_t2_tot = 0, think_t2 = 0;
+    } req_prev_;
     mtl::Buffer emask_, reap_buf_;         // STRATA_METAL_EXPERT_MASK (nl*512 u8) and STRATA_METAL_REAP_DUMP (nl*512*4 u32)
     mtl::Buffer router_bf16_buf_;          // STRATA_METAL_ROUTER_BF16: narrowed BF16 copy of F32 blk.*.ffn_gate_inp (100% top-10 parity, 2x less BW)
     std::vector<gguf::Tensor> router_bf16_t_;
@@ -774,6 +812,7 @@ public:
     void kv_ssd_report(FILE* f) const {
         if (kv_ssd_) kv_ssd_->report(f);
     }
+    void req_telemetry_report(FILE* f);
     void stream_dump_profile(const char* path) const {
         if (st_ && path && *path) st_->dump_profile(path);
     }
@@ -1551,6 +1590,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             const int n_qsa_tot = G_NL / G_QI + loop_extra_qsa();
             kv_ssd_ = std::make_unique<MFlashKv>();
             if (!kv_ssd_->init(n_qsa_tot, MAXC, hot_k * 1024, k_row_b, v_row_b, sc_row_b, "", err)) return false;
+            if (!swap_pool_.configure_from_env(err)) return false;
+            if (swap_pool_.enabled())
+                std::fprintf(stderr, "strata metal: MFlashKV swap pool ON (slots=%zu, zero-copy fd swap + >=8K side-request guard)\n",
+                             swap_pool_.max_slots());
             kv_wmap_ = A(4 * (size_t) n_qsa_tot * MAXT);
         }
     }
@@ -3923,6 +3966,7 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     adaptive_t1_ = false;
     adaptive_skip_pos_ = INT64_MAX;
     last_T_ = 0;
+    if (kv_ssd_) kv_ssd_->clamp_pooled_synced_rows(c.ids.size() / MFlashKv::kBlk);
     if (think_cvec_dir_.handle || cvec_tap_sum_.handle || loop_adaptive_ || lp_) {
         if ((size_t) max_cells_ > think_after_.size()) think_after_.assign((size_t) max_cells_, 0);
         bool st = false;
@@ -5638,9 +5682,136 @@ void window_df2_cost(int64_t pos, int32_t token, int& depth, double& wait, uint6
     g_the_window->df2_cost_sample(pos, token, depth, wait, kv);
     if (completed) depth = g_the_window->last_depth();
 }
+void Window::req_telemetry_report(FILE* f) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_METAL_REQ_STATS");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    if (!enabled) return;
+    std::string parts;
+    auto add_sep = [&] { if (!parts.empty()) parts += " | "; };
+    char buf[384];
+
+    if (st_) {
+        const uint64_t hits = st_->hits(), misses = st_->misses(), pre = st_->prefetch_hits();
+        const uint64_t pm = st_->prompt_misses(), pl = st_->prompt_lookups(), rb = st_->bytes_read();
+        const double wm = st_->wait_ms(), pwm = st_->prompt_wait_ms();
+        const uint64_t dh = hits - req_prev_.ar_hits, dm = misses - req_prev_.ar_misses, dp = pre - req_prev_.ar_pre_hits;
+        const uint64_t dpm = pm - req_prev_.ar_p_misses, dpl = pl - req_prev_.ar_p_lookups, drb = rb - req_prev_.ar_read_bytes;
+        const double dw = wm - req_prev_.ar_wait_ms, dpw = pwm - req_prev_.ar_p_wait_ms;
+        req_prev_.ar_hits = hits; req_prev_.ar_misses = misses; req_prev_.ar_pre_hits = pre;
+        req_prev_.ar_p_misses = pm; req_prev_.ar_p_lookups = pl; req_prev_.ar_read_bytes = rb;
+        req_prev_.ar_wait_ms = wm; req_prev_.ar_p_wait_ms = pwm;
+        const uint64_t dtot = dh + dp + dm;
+        if (dtot > 0 || dpl > 0) {
+            add_sep();
+            const double hr = dtot > 0 ? 100.0 * (double) (dh + dp) / (double) dtot : 100.0;
+            if (dpl > 0) {
+                std::snprintf(buf, sizeof buf, "arena %.2f%% hit (%llu hits, %llu misses, wait %.1f ms; prefill %llu misses, %.1f ms; read %.1f MiB)",
+                              hr, (unsigned long long) (dh + dp), (unsigned long long) dm, dw,
+                              (unsigned long long) dpm, dpw, (double) drb / (1024.0 * 1024.0));
+            } else {
+                std::snprintf(buf, sizeof buf, "arena %.2f%% hit (%llu hits, %llu misses, wait %.1f ms, read %.1f MiB)",
+                              hr, (unsigned long long) (dh + dp), (unsigned long long) dm, dw,
+                              (double) drb / (1024.0 * 1024.0));
+            }
+            parts += buf;
+        }
+    }
+
+    if (kv_ssd_) {
+        const MFlashKv::Stats s = kv_ssd_->stats();
+        const uint64_t dh = s.hits - req_prev_.kv_hits, dm = s.misses - req_prev_.kv_misses;
+        const uint64_t dr = s.read_bytes - req_prev_.kv_read_bytes, dwb = s.write_bytes - req_prev_.kv_write_bytes;
+        const uint64_t dso = s.swap_out_count - req_prev_.kv_swap_out, dsi = s.swap_in_count - req_prev_.kv_swap_in;
+        const double dres = s.resolve_ms - req_prev_.kv_resolve_ms;
+        const double dwarm = s.warm_restore_ms - req_prev_.kv_warm_ms;
+        const double dsrd = s.snap_read_ms - req_prev_.kv_snap_rd_ms;
+        const double dswr = s.snap_write_ms - req_prev_.kv_snap_wr_ms;
+        const double dsw_ms = (s.swap_out_ms - req_prev_.kv_swap_out_ms) + (s.swap_in_ms - req_prev_.kv_swap_in_ms);
+        req_prev_.kv_hits = s.hits; req_prev_.kv_misses = s.misses;
+        req_prev_.kv_read_bytes = s.read_bytes; req_prev_.kv_write_bytes = s.write_bytes;
+        req_prev_.kv_swap_out = s.swap_out_count; req_prev_.kv_swap_in = s.swap_in_count;
+        req_prev_.kv_resolve_ms = s.resolve_ms; req_prev_.kv_warm_ms = s.warm_restore_ms;
+        req_prev_.kv_snap_rd_ms = s.snap_read_ms; req_prev_.kv_snap_wr_ms = s.snap_write_ms;
+        req_prev_.kv_swap_out_ms = s.swap_out_ms; req_prev_.kv_swap_in_ms = s.swap_in_ms;
+        if (dh + dm > 0 || dwarm > 0.0 || dsrd > 0.0 || dswr > 0.0 || dso + dsi > 0) {
+            add_sep();
+            const double hr = (dh + dm) > 0 ? 100.0 * (double) dh / (double) (dh + dm) : 100.0;
+            std::snprintf(buf, sizeof buf, "KV %.2f%% hit (%llu misses, read %.1f MiB, write %.1f MiB, resolve %.1f ms",
+                          hr, (unsigned long long) dm, (double) dr / (1024.0 * 1024.0),
+                          (double) dwb / (1024.0 * 1024.0), dres);
+            parts += buf;
+            if (dwarm > 0.05) { std::snprintf(buf, sizeof buf, ", warm %.1f ms", dwarm); parts += buf; }
+            if (dso + dsi > 0) { std::snprintf(buf, sizeof buf, ", swap %llu/%llu %.1f ms", (unsigned long long) dso, (unsigned long long) dsi, dsw_ms); parts += buf; }
+            if (dsrd > 0.05 || dswr > 0.05) { std::snprintf(buf, sizeof buf, ", snap %.1f/%.1f ms", dsrd, dswr); parts += buf; }
+            parts += ")";
+        }
+    }
+
+    if (cx_) {
+        const auto& tm = cx_->seg_timing();
+        const uint64_t dsk = tm.n_cut_skipped - req_prev_.cut_skip;
+        const uint64_t dct = tm.n_cut - req_prev_.cut_tot;
+        req_prev_.cut_skip = tm.n_cut_skipped;
+        req_prev_.cut_tot = tm.n_cut;
+        if (dsk > 0) {
+            add_sep();
+            const uint64_t denom = dct + dsk;
+            std::snprintf(buf, sizeof buf, "cut_skip %llu/%llu (%.1f%%)",
+                          (unsigned long long) dsk, (unsigned long long) denom,
+                          denom > 0 ? 100.0 * (double) dsk / (double) denom : 0.0);
+            parts += buf;
+        }
+    }
+
+    {
+        int64_t dem = 0, tot = 0, mid = 0;
+        loop_dyn_t2_counts(dem, tot, mid);
+        const int64_t ddem = dem - req_prev_.dyn_t2_dem;
+        const int64_t dtot = tot - req_prev_.dyn_t2_tot;
+        const int64_t dmid = mid - req_prev_.think_t2;
+        req_prev_.dyn_t2_dem = dem; req_prev_.dyn_t2_tot = tot; req_prev_.think_t2 = mid;
+        if (dtot > 0) {
+            add_sep();
+            if (dmid > 0)
+                std::snprintf(buf, sizeof buf, "dyn_t2 %lld/%lld (%.1f%%, mid %lld)",
+                              (long long) ddem, (long long) dtot, 100.0 * (double) ddem / (double) dtot, (long long) dmid);
+            else
+                std::snprintf(buf, sizeof buf, "dyn_t2 %lld/%lld (%.1f%%)",
+                              (long long) ddem, (long long) dtot, 100.0 * (double) ddem / (double) dtot);
+            parts += buf;
+        }
+    }
+
+    {
+        const uint64_t dsk = ace_skipped_ - req_prev_.ace_skip;
+        const uint64_t dtot = ace_total_ - req_prev_.ace_tot;
+        req_prev_.ace_skip = ace_skipped_;
+        req_prev_.ace_tot = ace_total_;
+        if (dtot > 0) {
+            add_sep();
+            std::snprintf(buf, sizeof buf, "ace %llu/%llu (%.1f%%)",
+                          (unsigned long long) dsk, (unsigned long long) dtot,
+                          100.0 * (double) dsk / (double) dtot);
+            parts += buf;
+        }
+    }
+
+    if (!parts.empty()) {
+        std::fprintf(f, "strata metal req: %s\n", parts.c_str());
+    }
+}
+
+bool window_metal_streaming() {
+    return g_the_window != nullptr && g_the_window->ready() && g_the_window->streaming();
+}
+
 void window_stream_on_request_end() {
-    if (const char* s = std::getenv("STRATA_METAL_KV_SSD_STATS"); s && std::atoi(s) != 0 && g_the_window) {
-        g_the_window->kv_ssd_report(stderr);
+    if (g_the_window) {
+        g_the_window->req_telemetry_report(stderr);
+        if (const char* s = std::getenv("STRATA_METAL_KV_SSD_STATS"); s && std::atoi(s) != 0)
+            g_the_window->kv_ssd_report(stderr);
         std::fflush(stderr);
     }
     if (!g_stream_window) return;
@@ -5712,9 +5883,304 @@ bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strat
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
     g_the_window->activate(g_the_window->set_of(ss));
-    const bool ok = g_the_window->checkpoint_restore(c, err);
+    bool ok = g_the_window->checkpoint_restore(c, err);
     g_the_window->activate(0);
     return ok;
+}
+namespace {
+std::array<int64_t, 18> swap_geometry_key(const strata::core::ModelGeometry& g) {
+    return {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+            g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
+            g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
+            g.hc, g.hc_lr, g.n_expert, g.n_ff};
+}
+void spill_swap_entry(MFlashKv* kv, const MFlashSwapPool::Entry& entry, const strata::core::ModelGeometry& g,
+                      const strata::core::SessionState& ss, const Window::SwapSpillFn& on_spill, const char* why) {
+    if (!kv || !on_spill || !entry.backing.valid() || entry.live_key.ids.empty()) return;
+    std::vector<uint8_t> blob;
+    std::string err;
+    if (!kv->read_backing_meta(entry.backing, blob, err)) {
+        std::fprintf(stderr, "strata serve: MFlashKV swap spill (%s): %s\n", why, err.c_str());
+        return;
+    }
+    strata::core::SavedConversation meta;
+    if (!deserialize_swap_meta(blob.data(), blob.size(), meta, err)) {
+        std::fprintf(stderr, "strata serve: MFlashKV swap spill (%s): %s\n", why, err.c_str());
+        return;
+    }
+    const int64_t upto = (int64_t) meta.live.ids.size();
+    const size_t n_qsa = (size_t) ss.qsa_alloc;
+    if (!ss.qsa_states || (int) n_qsa != kv->n_qsa()) return;
+    std::vector<strata::core::SessionKvSource> sources(n_qsa);
+    uint64_t est = (uint64_t) meta.bytes();
+    for (size_t j = 0; j < n_qsa; ++j) {
+        if (!strata::core::conversation_kv_source(sources[j], ss.qsa_states[ss.qsa_ord0 + j], g, upto, true, err)) {
+            std::fprintf(stderr, "strata serve: MFlashKV swap spill (%s): %s\n", why, err.c_str());
+            return;
+        }
+        const auto sizes = sources[j].sizes;
+        for (size_t p = 0; p < 5; ++p) est += sizes[p];
+        auto ser_err = std::make_shared<std::string>();
+        const MFlashKv::Backing* bp = &entry.backing;
+        const int qi = (int) j;
+        sources[j].read = [kv, bp, qi, sizes, ser_err](size_t part, size_t offset, void* dst, size_t n) -> bool {
+            if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) {
+                *ser_err = "MFlashKV swap backing read out of range";
+                return false;
+            }
+            if (part < 4) {
+                if (!kv->read_backing_part(*bp, qi, (int) part, offset, dst, n)) {
+                    *ser_err = "MFlashKV swap backing KV read failed";
+                    return false;
+                }
+                return true;
+            }
+            if (!kv->read_backing_pooled(*bp, qi, offset, dst, n)) {
+                *ser_err = "MFlashKV swap backing pooled read failed";
+                return false;
+            }
+            return true;
+        };
+        sources[j].error = [ser_err] { return *ser_err; };
+    }
+    on_spill(std::move(meta), std::move(sources), est, why);
+}
+}  // namespace
+
+bool Window::kv_swap_park(const strata::core::ConversationView& view, const strata::core::ModelGeometry& g,
+                          const strata::core::SessionState& ss, const SwapSpillFn& on_evict_spill,
+                          std::vector<size_t>* dropped_superseded, std::string& err, double* ms_out) {
+    if (!kv_swap_enabled()) { err = "MFlashKV swap pool is not enabled"; return false; }
+    if (view.ids.empty() || (int64_t) view.ids.size() > max_cells_) {
+        err = "MFlashKV swap park: invalid token count";
+        return false;
+    }
+    const double t0 = now_ms();
+    strata::core::SavedConversation meta;
+    meta.geometry = swap_geometry_key(g);
+    meta.layer_lo = ss.layer_lo;
+    meta.layer_hi = ss.layer_hi;
+    meta.cvec = view.cvec;
+    meta.loop_key = view.loop_key;
+    meta.live.ids = view.ids;
+    meta.live.imgs = view.images;
+    if (!checkpoint_save(meta.live, err)) return false;
+    meta.checkpoints = view.checkpoints;
+
+    std::vector<uint8_t> blob;
+    serialize_swap_meta(meta, blob);
+
+    const size_t pooled_row_b = (size_t) G_ID * idx_elem_b();
+    const size_t pooled_cap = pooled_.empty() ? 0 : (pooled_[0].bytes / pooled_row_b);
+    const size_t pooled_rows = std::min(pooled_cap, (size_t) (view.ids.size() / MFlashKv::kBlk) + 2);
+    std::vector<const void*> pooled_ptrs(pooled_.size(), nullptr);
+    for (size_t j = 0; j < pooled_.size(); ++j) pooled_ptrs[j] = pooled_[j].ptr;
+
+    MFlashSwapPool::Entry entry;
+    entry.cvec = view.cvec;
+    entry.loop_key = view.loop_key;
+    entry.live_key.ids = view.ids;
+    entry.live_key.imgs = view.images;
+    entry.ckpt_keys.reserve(view.checkpoints.size());
+    for (const auto& ck : view.checkpoints) {
+        strata::core::ConversationCheckpoint k;
+        k.ids = ck.ids;
+        k.imgs = ck.imgs;
+        entry.ckpt_keys.push_back(std::move(k));
+    }
+    if (!kv_ssd_->detach_backing(entry.backing, (int64_t) view.ids.size(),
+                                 pooled_ptrs.empty() ? nullptr : pooled_ptrs.data(),
+                                 pooled_row_b, pooled_rows,
+                                 blob.data(), blob.size(), /*open_fresh=*/true, err)) {
+        return false;
+    }
+    std::optional<MFlashSwapPool::Entry> evicted;
+    swap_pool_.put(std::move(entry), dropped_superseded, &evicted);
+    if (evicted && evicted->live_key.ids.size() >= MFlashSwapPool::kProtectedTokens && on_evict_spill) {
+        spill_swap_entry(kv_ssd_.get(), *evicted, g, ss, on_evict_spill, "evicted from MFlashKV swap pool");
+    }
+    if (ms_out) *ms_out = now_ms() - t0;
+    return true;
+}
+
+bool Window::kv_swap_restore(uint64_t serial, int64_t restore_upto, bool restore_live, bool borrow_only,
+                             const strata::core::ModelGeometry& g, strata::core::SessionState& ss,
+                             const strata::core::ConversationView* outgoing_view, const SwapSpillFn& on_evict_spill,
+                             std::vector<int32_t>& live_out,
+                             std::vector<strata::core::ConversationImageKey>& imgs_out,
+                             std::vector<strata::core::ConversationCheckpoint>& checks_out,
+                             bool& cvec_out, uint64_t& loop_key_out, std::string& err, double* ms_out) {
+    if (!kv_swap_enabled()) { err = "MFlashKV swap pool is not enabled"; return false; }
+    if (swap_pool_.find(serial) == nullptr) { err = "MFlashKV swap entry not found"; return false; }
+    const double t0 = now_ms();
+
+    const size_t pooled_row_b = (size_t) G_ID * idx_elem_b();
+    const size_t pooled_cap = pooled_.empty() ? 0 : (pooled_[0].bytes / pooled_row_b);
+    std::vector<const void*> pooled_c_ptrs(pooled_.size(), nullptr);
+    std::vector<void*> pooled_m_ptrs(pooled_.size(), nullptr);
+    for (size_t j = 0; j < pooled_.size(); ++j) {
+        pooled_c_ptrs[j] = pooled_[j].ptr;
+        pooled_m_ptrs[j] = pooled_[j].ptr;
+    }
+
+    // Step 1: optionally detach outgoing live conversation into a local Entry before mutating live buffers.
+    std::optional<MFlashSwapPool::Entry> out_entry;
+    if (outgoing_view != nullptr && !outgoing_view->ids.empty() && (int64_t) outgoing_view->ids.size() <= max_cells_) {
+        strata::core::SavedConversation out_meta;
+        out_meta.geometry = swap_geometry_key(g);
+        out_meta.layer_lo = ss.layer_lo;
+        out_meta.layer_hi = ss.layer_hi;
+        out_meta.cvec = outgoing_view->cvec;
+        out_meta.loop_key = outgoing_view->loop_key;
+        out_meta.live.ids = outgoing_view->ids;
+        out_meta.live.imgs = outgoing_view->images;
+        if (!checkpoint_save(out_meta.live, err)) return false;
+        out_meta.checkpoints = outgoing_view->checkpoints;
+        std::vector<uint8_t> out_blob;
+        serialize_swap_meta(out_meta, out_blob);
+        const size_t out_rows = std::min(pooled_cap, (size_t) (outgoing_view->ids.size() / MFlashKv::kBlk) + 2);
+        MFlashSwapPool::Entry e;
+        e.cvec = outgoing_view->cvec;
+        e.loop_key = outgoing_view->loop_key;
+        e.live_key.ids = outgoing_view->ids;
+        e.live_key.imgs = outgoing_view->images;
+        e.ckpt_keys.reserve(outgoing_view->checkpoints.size());
+        for (const auto& ck : outgoing_view->checkpoints) {
+            strata::core::ConversationCheckpoint k;
+            k.ids = ck.ids;
+            k.imgs = ck.imgs;
+            e.ckpt_keys.push_back(std::move(k));
+        }
+        // Keep open_fresh=false: either borrow_backing_prefix or attach_backing immediately installs the next fd.
+        if (!kv_ssd_->detach_backing(e.backing, (int64_t) outgoing_view->ids.size(),
+                                     pooled_c_ptrs.empty() ? nullptr : pooled_c_ptrs.data(),
+                                     pooled_row_b, out_rows,
+                                     out_blob.data(), out_blob.size(), /*open_fresh=*/false, err)) {
+            return false;
+        }
+        out_entry.emplace(std::move(e));
+    }
+
+    // Step 2: attach incoming backing (zero-copy fd swap) or non-destructively borrow prefix.
+    std::vector<uint8_t> in_blob;
+    bool attached = false;
+    if (borrow_only) {
+        const MFlashSwapPool::Entry* donor = swap_pool_.find(serial);
+        if (!donor) {
+            err = "MFlashKV swap donor vanished";
+        } else {
+            attached = kv_ssd_->borrow_backing_prefix(
+                donor->backing, restore_upto,
+                pooled_m_ptrs.empty() ? nullptr : pooled_m_ptrs.data(),
+                pooled_row_b, pooled_cap, in_blob, err);
+            if (attached) swap_pool_.touch(serial);
+        }
+    } else {
+        auto taken = swap_pool_.take(serial);
+        if (!taken) {
+            err = "MFlashKV swap entry vanished";
+        } else {
+            attached = kv_ssd_->attach_backing(
+                std::move(taken->backing), restore_upto,
+                pooled_m_ptrs.empty() ? nullptr : pooled_m_ptrs.data(),
+                pooled_row_b, pooled_cap, in_blob, /*warm=*/true, err);
+        }
+    }
+
+    // Publish outgoing entry to swap pool (and spill any evicted >=8K entry to Tier 2).
+    if (out_entry) {
+        if (!attached) {
+            // Re-attach outgoing backing so live MFlashKv never stays with fd_ == -1 on error.
+            std::vector<uint8_t> dummy_blob;
+            std::string rec_err;
+            (void) kv_ssd_->attach_backing(std::move(out_entry->backing), out_entry->backing.captured_tokens,
+                                           pooled_m_ptrs.empty() ? nullptr : pooled_m_ptrs.data(),
+                                           pooled_row_b, pooled_cap, dummy_blob, /*warm=*/false, rec_err);
+            return false;
+        }
+        std::optional<MFlashSwapPool::Entry> evicted;
+        swap_pool_.put(std::move(*out_entry), nullptr, &evicted);
+        if (evicted && evicted->live_key.ids.size() >= MFlashSwapPool::kProtectedTokens && on_evict_spill) {
+            spill_swap_entry(kv_ssd_.get(), *evicted, g, ss, on_evict_spill, "evicted from MFlashKV swap pool");
+        }
+    }
+    if (!attached) return false;
+
+    strata::core::SavedConversation meta;
+    if (!deserialize_swap_meta(in_blob.data(), in_blob.size(), meta, err)) return false;
+
+    if (restore_live) {
+        if (!strata::core::conversation_checkpoint_restore(meta.live, ss, g, err)) return false;
+        live_out = std::move(meta.live.ids);
+        imgs_out = std::move(meta.live.imgs);
+        checks_out = std::move(meta.checkpoints);
+    } else {
+        live_out.clear();
+        imgs_out.clear();
+        checks_out = std::move(meta.checkpoints);
+    }
+    cvec_out = meta.cvec;
+    loop_key_out = meta.loop_key;
+    if (ms_out) *ms_out = now_ms() - t0;
+    return true;
+}
+
+void Window::kv_swap_flush_to_spill(const strata::core::ModelGeometry& g, const strata::core::SessionState& ss,
+                                    const SwapSpillFn& on_spill) {
+    if (!kv_ssd_ || !on_spill) return;
+    auto entries = swap_pool_.take_all_mru();
+    for (const auto& e : entries) {
+        spill_swap_entry(kv_ssd_.get(), e, g, ss, on_spill, "shutdown persist");
+    }
+}
+
+bool window_kv_swap_enabled() {
+    return g_the_window != nullptr && g_the_window->ready() && g_the_window->kv_swap_enabled();
+}
+size_t window_kv_swap_size() {
+    return g_the_window != nullptr ? g_the_window->kv_swap_size() : 0;
+}
+size_t window_kv_swap_clear() {
+    return g_the_window != nullptr ? g_the_window->kv_swap_clear() : 0;
+}
+bool window_kv_swap_best(const std::vector<int64_t>& ids,
+                         const std::vector<strata::core::ConversationImageKey>& imgs,
+                         bool cvec, uint64_t loop_key,
+                         uint64_t& serial, int64_t& tokens, int64_t& entry_live_tokens, bool& live) {
+    serial = 0; tokens = 0; entry_live_tokens = 0; live = false;
+    if (g_the_window == nullptr) return false;
+    const MFlashSwapMatch m = g_the_window->kv_swap_best(ids, imgs, cvec, loop_key);
+    serial = m.serial; tokens = m.tokens; entry_live_tokens = m.entry_live_tokens; live = m.live;
+    return m.tokens > 0;
+}
+bool window_kv_swap_park(const strata::core::ConversationView& view, const strata::core::ModelGeometry& g,
+                         const strata::core::SessionState& ss,
+                         const std::function<void(strata::core::SavedConversation&&,
+                                                  std::vector<strata::core::SessionKvSource>&&,
+                                                  uint64_t, const char*)>& on_evict_spill,
+                         std::vector<size_t>* dropped_superseded, std::string& err, double* ms_out) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    return g_the_window->kv_swap_park(view, g, ss, on_evict_spill, dropped_superseded, err, ms_out);
+}
+bool window_kv_swap_restore(uint64_t serial, int64_t restore_upto, bool restore_live, bool borrow_only,
+                            const strata::core::ModelGeometry& g, strata::core::SessionState& ss,
+                            const strata::core::ConversationView* outgoing_view,
+                            const std::function<void(strata::core::SavedConversation&&,
+                                                     std::vector<strata::core::SessionKvSource>&&,
+                                                     uint64_t, const char*)>& on_evict_spill,
+                            std::vector<int32_t>& live_out,
+                            std::vector<strata::core::ConversationImageKey>& imgs_out,
+                            std::vector<strata::core::ConversationCheckpoint>& checks_out,
+                            bool& cvec_out, uint64_t& loop_key_out, std::string& err, double* ms_out) {
+    if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
+    return g_the_window->kv_swap_restore(serial, restore_upto, restore_live, borrow_only, g, ss, outgoing_view,
+                                         on_evict_spill, live_out, imgs_out, checks_out, cvec_out, loop_key_out, err, ms_out);
+}
+void window_kv_swap_flush_to_spill(const strata::core::ModelGeometry& g, const strata::core::SessionState& ss,
+                                   const std::function<void(strata::core::SavedConversation&&,
+                                                            std::vector<strata::core::SessionKvSource>&&,
+                                                            uint64_t, const char*)>& on_spill) {
+    if (g_the_window != nullptr && g_the_window->ready()) g_the_window->kv_swap_flush_to_spill(g, ss, on_spill);
 }
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err) {
     return ((Window*) w)->slots_init(slots, err);

@@ -91,6 +91,11 @@ public:
         warm_restore_ms_ = 0;
         snap_read_ms_ = 0;
         snap_write_ms_ = 0;
+        swap_out_ms_ = 0;
+        swap_in_ms_ = 0;
+        swap_out_count_ = 0;
+        swap_in_count_ = 0;
+        pooled_synced_rows_ = 0;
         discard_snapshot_stages();
         n_qsa_ = n_qsa;
         max_cells_ = max_cells;
@@ -117,29 +122,18 @@ public:
             if (const char* e = std::getenv("STRATA_METAL_KV_SSD_DIR"); e && *e) base = e;
             else base = "/tmp";
         }
-        const std::string path = base + "/strata-mflashkv-" + std::to_string((long long) getpid()) + ".bin";
-        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-        if (fd_ < 0) {
-            err = "mflashkv: failed to open backing file " + path;
-            return false;
-        }
-        // Unlink immediately so disk space is always reclaimed even on SIGKILL/crash.
-        ::unlink(path.c_str());
+        base_dir_ = base;
         const char* ecache = std::getenv("STRATA_METAL_KV_SSD_CACHE");
-        const bool os_cache = ecache && std::atoi(ecache) != 0;
+        os_cache_ = ecache && std::atoi(ecache) != 0;
         // This file is unlinked and private to a single cache instance. The
         // external snapshot format is unchanged. Leave uncached I/O aligned.
         const char* packed = std::getenv("STRATA_METAL_KV_PACKED");
-        if (os_cache && packed && std::strcmp(packed, "1") == 0)
+        if (os_cache_ && packed && std::strcmp(packed, "1") == 0)
             blk_disk_bytes_ = raw_blk_bytes_;
         const char* ahead = std::getenv("STRATA_METAL_KV_ADVISE");
-        advise_ = os_cache && ahead && std::strcmp(ahead, "1") == 0;
-#ifdef F_NOCACHE
-        if (!os_cache) ::fcntl(fd_, F_NOCACHE, 1);
-#endif
-#ifdef F_RDAHEAD
-        ::fcntl(fd_, F_RDAHEAD, 0);
-#endif
+        advise_ = os_cache_ && ahead && std::strcmp(ahead, "1") == 0;
+        fd_ = open_backing_fd(err);
+        if (fd_ < 0) return false;
 
         layers_.resize((size_t) n_qsa_);
         plan_seen_.assign((size_t) ((n_logical_blks_ + 63) / 64), 0ULL);
@@ -169,7 +163,7 @@ public:
                      "logical=%lld cells, disk block=%zu B %s, %d I/O threads, policy=%s%s)\n",
                      hot_cells(), n_hot_blks_,
                      (double) n_qsa_ * (double) hot_cells() * (double) (k_row_b_ + v_row_b_ + 2 * sc_row_b_) / (1024.0 * 1024.0),
-                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache ? "OS-cache" : "F_NOCACHE", n_workers_, reuse_ ? "reuse" : "clock",
+                     n_qsa_, (long long) max_cells_, blk_disk_bytes_, os_cache_ ? "OS-cache" : "F_NOCACHE", n_workers_, reuse_ ? "reuse" : "clock",
                      pipe_rows_ > 0 ? (", pipe=" + std::to_string(pipe_rows_)).c_str() : "");
         return true;
     }
@@ -247,10 +241,475 @@ public:
         L.gpu_pinned_epoch = 0;
         L.used_slots = 0;
         L.evicted_any = false;
+        pooled_synced_rows_ = 0;
     }
 
     void reset_all(bool clear_disk_flags = true) {
         for (int qi = 0; qi < n_qsa_; ++qi) reset_layer(qi, clear_disk_flags);
+        pooled_synced_rows_ = 0;
+    }
+
+    size_t pooled_synced_rows() const { return pooled_synced_rows_; }
+    void set_pooled_synced_rows(size_t rows) { pooled_synced_rows_ = rows; }
+    void clamp_pooled_synced_rows(size_t rows) {
+        if (rows < pooled_synced_rows_) pooled_synced_rows_ = rows;
+    }
+
+    // Detached unlinked backing file for Zero-Copy MFlashKV conversation switching.
+    // Holds the full cold KV blocks (at offsets [0 .. kv_region)), synced indexer pooled rows
+    // (at [pooled_off .. meta_off)), and serialized live+checkpoint running state (at meta_off).
+    struct Backing {
+        int fd = -1;
+        std::vector<std::vector<uint8_t>> blk_on_disk;
+        size_t pooled_row_bytes = 0;
+        size_t pooled_rows = 0;
+        size_t pooled_synced_rows = 0;
+        uint64_t pooled_off = 0;
+        uint64_t pooled_layer_stride = 0;
+        uint64_t meta_off = 0;
+        uint64_t meta_bytes = 0;
+        int64_t captured_tokens = 0;
+
+        Backing() = default;
+        Backing(const Backing&) = delete;
+        Backing& operator=(const Backing&) = delete;
+        Backing(Backing&& o) noexcept
+            : fd(o.fd), blk_on_disk(std::move(o.blk_on_disk)),
+              pooled_row_bytes(o.pooled_row_bytes), pooled_rows(o.pooled_rows),
+              pooled_synced_rows(o.pooled_synced_rows), pooled_off(o.pooled_off),
+              pooled_layer_stride(o.pooled_layer_stride), meta_off(o.meta_off),
+              meta_bytes(o.meta_bytes), captured_tokens(o.captured_tokens) {
+            o.fd = -1;
+            o.pooled_rows = 0;
+            o.pooled_synced_rows = 0;
+            o.meta_bytes = 0;
+            o.captured_tokens = 0;
+        }
+        Backing& operator=(Backing&& o) noexcept {
+            if (this != &o) {
+                close();
+                fd = o.fd;
+                blk_on_disk = std::move(o.blk_on_disk);
+                pooled_row_bytes = o.pooled_row_bytes;
+                pooled_rows = o.pooled_rows;
+                pooled_synced_rows = o.pooled_synced_rows;
+                pooled_off = o.pooled_off;
+                pooled_layer_stride = o.pooled_layer_stride;
+                meta_off = o.meta_off;
+                meta_bytes = o.meta_bytes;
+                captured_tokens = o.captured_tokens;
+                o.fd = -1;
+                o.pooled_rows = 0;
+                o.pooled_synced_rows = 0;
+                o.meta_bytes = 0;
+                o.captured_tokens = 0;
+            }
+            return *this;
+        }
+        ~Backing() { close(); }
+        void close() {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+            blk_on_disk.clear();
+            pooled_rows = 0;
+            pooled_synced_rows = 0;
+            meta_bytes = 0;
+            captured_tokens = 0;
+        }
+        bool valid() const { return fd >= 0; }
+    };
+
+    // Flush dirty hot-pool blocks, append delta pooled rows + metadata blob to current backing fd,
+    // and move ownership of the backing fd + disk bitmasks into `out`.
+    // When `open_fresh` is true, opens a fresh empty backing fd and resets the live hot pool.
+    // When `open_fresh` is false, caller MUST immediately call `attach_backing` (swap path).
+    bool detach_backing(Backing& out, int64_t captured_tokens,
+                        const void* const* pooled_ptrs, size_t pooled_row_bytes, size_t pooled_rows,
+                        const void* meta_blob, size_t meta_bytes, bool open_fresh, std::string& err) {
+        if (failed() || fd_ < 0 || n_qsa_ <= 0) {
+            err = "mflashkv: cannot detach backing (not ready or I/O failed)";
+            return false;
+        }
+        if (captured_tokens < 0 || captured_tokens > max_cells_) {
+            err = "mflashkv: detach captured_tokens out of range";
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        invalidate_read_stage();
+        if (write_stage_.active && !flush_write_stage()) {
+            err = "mflashkv: flush write stage failed before detach";
+            return false;
+        }
+        flush_all();
+        if (failed()) {
+            err = "mflashkv: flush dirty failed before detach";
+            return false;
+        }
+
+        const uint64_t pooled_off = align4k((uint64_t) n_qsa_ * (uint64_t) n_logical_blks_ * (uint64_t) blk_disk_bytes_);
+        const size_t max_pooled_rows = (size_t) n_logical_blks_ + 4;
+        const size_t clamped_rows = std::min(pooled_rows, max_pooled_rows);
+        const uint64_t pooled_stride = pooled_row_bytes > 0
+            ? align4k((uint64_t) max_pooled_rows * (uint64_t) pooled_row_bytes)
+            : 0;
+        const uint64_t meta_off = align4k(pooled_off + (uint64_t) n_qsa_ * pooled_stride);
+
+        // Write only unsynced pooled rows [row0 .. clamped_rows) across all QSA layers in parallel.
+        // Round row0 down to a 4 KiB page boundary so F_NOCACHE writes stay strictly aligned.
+        if (pooled_ptrs != nullptr && pooled_row_bytes > 0 && clamped_rows > 0) {
+            const size_t complete_rows = (size_t) (captured_tokens / kBlk);
+            size_t row0 = std::min(pooled_synced_rows_, std::min(complete_rows, clamped_rows));
+            if (pooled_row_bytes <= 4096 && (4096 % pooled_row_bytes) == 0) {
+                const size_t rpp = 4096 / pooled_row_bytes;
+                row0 = (row0 / rpp) * rpp;
+            } else {
+                row0 = 0;
+            }
+            if (row0 < clamped_rows) {
+                const size_t delta_bytes = (clamped_rows - row0) * pooled_row_bytes;
+                const size_t write_len = os_cache_ ? delta_bytes : align4k_sz(delta_bytes);
+                const uint64_t rel_off = (uint64_t) row0 * (uint64_t) pooled_row_bytes;
+                std::atomic<bool> ok{true};
+                parallel_for_io((size_t) n_qsa_, [&](size_t qi, std::vector<uint8_t>& buf) {
+                    const uint8_t* src = static_cast<const uint8_t*>(pooled_ptrs[qi]);
+                    if (!src) return;
+                    const uint64_t off = pooled_off + (uint64_t) qi * pooled_stride + rel_off;
+                    if (write_len == delta_bytes) {
+                        if (!pwrite_all_fd(fd_, src + rel_off, delta_bytes, off)) ok.store(false, std::memory_order_relaxed);
+                    } else {
+                        if (buf.size() < write_len) buf.resize(write_len);
+                        std::memcpy(buf.data(), src + rel_off, delta_bytes);
+                        std::memset(buf.data() + delta_bytes, 0, write_len - delta_bytes);
+                        if (!pwrite_all_fd(fd_, buf.data(), write_len, off)) ok.store(false, std::memory_order_relaxed);
+                    }
+                });
+                if (!ok.load(std::memory_order_relaxed)) {
+                    err = "mflashkv: failed to write pooled rows during detach";
+                    return false;
+                }
+            }
+        }
+
+        // Write serialized live+checkpoints metadata blob in parallel 1 MiB chunks.
+        if (meta_blob != nullptr && meta_bytes > 0) {
+            constexpr size_t kChunk = 1u << 20;
+            const size_t n_chunks = (meta_bytes + kChunk - 1) / kChunk;
+            const uint8_t* msrc = static_cast<const uint8_t*>(meta_blob);
+            std::atomic<bool> ok{true};
+            parallel_for_io(n_chunks, [&](size_t ci, std::vector<uint8_t>& buf) {
+                const size_t off = ci * kChunk;
+                const size_t n = std::min(kChunk, meta_bytes - off);
+                const size_t wlen = os_cache_ ? n : align4k_sz(n);
+                if (wlen == n) {
+                    if (!pwrite_all_fd(fd_, msrc + off, n, meta_off + off)) ok.store(false, std::memory_order_relaxed);
+                } else {
+                    if (buf.size() < wlen) buf.resize(wlen);
+                    std::memcpy(buf.data(), msrc + off, n);
+                    std::memset(buf.data() + n, 0, wlen - n);
+                    if (!pwrite_all_fd(fd_, buf.data(), wlen, meta_off + off)) ok.store(false, std::memory_order_relaxed);
+                }
+            });
+            if (!ok.load(std::memory_order_relaxed)) {
+                err = "mflashkv: failed to write metadata blob during detach";
+                return false;
+            }
+        }
+
+        int fresh_fd = -1;
+        if (open_fresh) {
+            fresh_fd = open_backing_fd(err);
+            if (fresh_fd < 0) return false;
+        }
+
+        out.close();
+        out.fd = fd_;
+        out.blk_on_disk.resize((size_t) n_qsa_);
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            out.blk_on_disk[(size_t) qi] = std::move(layers_[(size_t) qi].blk_on_disk);
+            layers_[(size_t) qi].blk_on_disk.assign((size_t) n_logical_blks_, 0);
+        }
+        out.pooled_row_bytes = pooled_row_bytes;
+        out.pooled_rows = (pooled_ptrs != nullptr && pooled_row_bytes > 0) ? clamped_rows : 0;
+        out.pooled_synced_rows = (pooled_ptrs != nullptr && pooled_row_bytes > 0 && clamped_rows > 0)
+            ? (size_t) (captured_tokens / kBlk) : 0;
+        out.pooled_off = pooled_off;
+        out.pooled_layer_stride = pooled_stride;
+        out.meta_off = meta_off;
+        out.meta_bytes = meta_bytes;
+        out.captured_tokens = captured_tokens;
+
+        fd_ = fresh_fd;
+        if (open_fresh) reset_all(true);
+        swap_out_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++swap_out_count_;
+        return true;
+    }
+
+    // Install a detached backing fd into live MFlashKv, read pooled rows + metadata blob in parallel,
+    // and optionally warm the hot RAM pool for [0 .. restore_upto).
+    bool attach_backing(Backing&& in, int64_t restore_upto,
+                        void* const* pooled_ptrs, size_t pooled_row_bytes, size_t pooled_cap_rows,
+                        std::vector<uint8_t>& meta_out, bool warm, std::string& err) {
+        if (failed() || !in.valid() || (int) in.blk_on_disk.size() != n_qsa_) {
+            err = "mflashkv: invalid backing for attach";
+            return false;
+        }
+        if (restore_upto < 0 || restore_upto > in.captured_tokens || restore_upto > max_cells_) {
+            err = "mflashkv: attach restore_upto out of range";
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        invalidate_read_stage();
+        clear_write_stage();
+
+        // Read metadata blob & pooled rows BEFORE mutating live fd_ so failure keeps state clean if caller still has fd_.
+        if (!read_backing_meta(in, meta_out, err)) return false;
+
+        if (pooled_ptrs != nullptr && pooled_row_bytes > 0 && in.pooled_rows > 0) {
+            if (in.pooled_row_bytes != pooled_row_bytes) {
+                err = "mflashkv: backing pooled row bytes mismatch";
+                return false;
+            }
+            const size_t want_rows = std::min(in.pooled_rows, std::min(pooled_cap_rows, (size_t) (restore_upto / kBlk) + 2));
+            if (want_rows > 0) {
+                const size_t need_bytes = want_rows * pooled_row_bytes;
+                const size_t read_len = os_cache_ ? need_bytes : align4k_sz(need_bytes);
+                std::atomic<bool> ok{true};
+                parallel_for_io((size_t) n_qsa_, [&](size_t qi, std::vector<uint8_t>& buf) {
+                    uint8_t* dst = static_cast<uint8_t*>(pooled_ptrs[qi]);
+                    if (!dst) return;
+                    const uint64_t off = in.pooled_off + (uint64_t) qi * in.pooled_layer_stride;
+                    if (read_len == need_bytes) {
+                        if (!pread_all_fd(in.fd, dst, need_bytes, off, true)) ok.store(false, std::memory_order_relaxed);
+                    } else {
+                        if (buf.size() < read_len) buf.resize(read_len);
+                        if (!pread_all_fd(in.fd, buf.data(), read_len, off, true)) { ok.store(false, std::memory_order_relaxed); return; }
+                        std::memcpy(dst, buf.data(), need_bytes);
+                    }
+                });
+                if (!ok.load(std::memory_order_relaxed)) {
+                    err = "mflashkv: failed to read pooled rows during attach";
+                    return false;
+                }
+            }
+        }
+
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = in.fd;
+        in.fd = -1;
+        const int keep_blks = (int) ((restore_upto + kBlk - 1) / kBlk);
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            Layer& L = layers_[(size_t) qi];
+            L.blk_on_disk = std::move(in.blk_on_disk[(size_t) qi]);
+            if ((int) L.blk_on_disk.size() != n_logical_blks_) L.blk_on_disk.resize((size_t) n_logical_blks_, 0);
+            if (restore_upto < in.captured_tokens && keep_blks < n_logical_blks_) {
+                std::fill(L.blk_on_disk.begin() + keep_blks, L.blk_on_disk.end(), 0);
+            }
+            reset_layer(qi, false);
+        }
+        if (warm && restore_upto > 0) {
+            for (int qi = 0; qi < n_qsa_; ++qi) warm_range(qi, restore_upto);
+        }
+        pooled_synced_rows_ = std::min(in.pooled_synced_rows, (size_t) (restore_upto / kBlk));
+        in.close();
+        swap_in_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++swap_in_count_;
+        return !failed();
+    }
+
+    // Non-destructively copy leading [0 .. upto) blocks + pooled rows + metadata from `donor`
+    // into a fresh live backing fd, leaving `donor` completely untouched in the swap pool.
+    bool borrow_backing_prefix(const Backing& donor, int64_t upto,
+                               void* const* pooled_ptrs, size_t pooled_row_bytes, size_t pooled_cap_rows,
+                               std::vector<uint8_t>& meta_out, std::string& err) {
+        if (failed() || !donor.valid() || (int) donor.blk_on_disk.size() != n_qsa_) {
+            err = "mflashkv: invalid donor backing for borrow";
+            return false;
+        }
+        if (upto <= 0 || upto > donor.captured_tokens || upto > max_cells_) {
+            err = "mflashkv: borrow prefix out of range";
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        invalidate_read_stage();
+        clear_write_stage();
+
+        if (!read_backing_meta(donor, meta_out, err)) return false;
+        int fresh_fd = open_backing_fd(err);
+        if (fresh_fd < 0) return false;
+
+        const int nb = (int) ((upto + kBlk - 1) / kBlk);
+        struct CopyJob { int qi, b0, cnt; };
+        std::vector<CopyJob> jobs;
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            const auto& disk = donor.blk_on_disk[(size_t) qi];
+            int b = 0;
+            while (b < nb) {
+                while (b < nb && !disk[(size_t) b]) ++b;
+                if (b >= nb) break;
+                const int b0 = b;
+                while (b < nb && disk[(size_t) b] && (b - b0) < kSnapChunkBlks) ++b;
+                jobs.push_back({qi, b0, b - b0});
+            }
+        }
+        std::atomic<bool> ok{true};
+        parallel_for_io(jobs.size(), [&](size_t idx, std::vector<uint8_t>& slab) {
+            const CopyJob j = jobs[idx];
+            const size_t bytes = (size_t) j.cnt * blk_disk_bytes_;
+            if (slab.size() < bytes) slab.resize(bytes);
+            const uint64_t off = disk_off(j.qi, j.b0);
+            if (!pread_all_fd(donor.fd, slab.data(), bytes, off, true) ||
+                !pwrite_all_fd(fresh_fd, slab.data(), bytes, off)) {
+                ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        if (!ok.load(std::memory_order_relaxed)) {
+            ::close(fresh_fd);
+            err = "mflashkv: failed to copy prefix blocks during borrow";
+            return false;
+        }
+
+        if (pooled_ptrs != nullptr && pooled_row_bytes > 0 && donor.pooled_rows > 0) {
+            if (donor.pooled_row_bytes != pooled_row_bytes) {
+                ::close(fresh_fd);
+                err = "mflashkv: donor pooled row bytes mismatch";
+                return false;
+            }
+            const size_t want_rows = std::min(donor.pooled_rows, std::min(pooled_cap_rows, (size_t) (upto / kBlk) + 2));
+            if (want_rows > 0) {
+                const size_t need_bytes = want_rows * pooled_row_bytes;
+                const size_t read_len = os_cache_ ? need_bytes : align4k_sz(need_bytes);
+                parallel_for_io((size_t) n_qsa_, [&](size_t qi, std::vector<uint8_t>& buf) {
+                    uint8_t* dst = static_cast<uint8_t*>(pooled_ptrs[qi]);
+                    if (!dst) return;
+                    const uint64_t off = donor.pooled_off + (uint64_t) qi * donor.pooled_layer_stride;
+                    if (read_len == need_bytes) {
+                        if (!pread_all_fd(donor.fd, dst, need_bytes, off, true)) ok.store(false, std::memory_order_relaxed);
+                    } else {
+                        if (buf.size() < read_len) buf.resize(read_len);
+                        if (!pread_all_fd(donor.fd, buf.data(), read_len, off, true)) { ok.store(false, std::memory_order_relaxed); return; }
+                        std::memcpy(dst, buf.data(), need_bytes);
+                    }
+                });
+                if (!ok.load(std::memory_order_relaxed)) {
+                    ::close(fresh_fd);
+                    err = "mflashkv: failed to read donor pooled rows during borrow";
+                    return false;
+                }
+            }
+        }
+
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = fresh_fd;
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            Layer& L = layers_[(size_t) qi];
+            std::fill(L.blk_on_disk.begin(), L.blk_on_disk.end(), 0);
+            const auto& d = donor.blk_on_disk[(size_t) qi];
+            for (int b = 0; b < nb && b < (int) d.size(); ++b) L.blk_on_disk[(size_t) b] = d[(size_t) b];
+            reset_layer(qi, false);
+            warm_range(qi, upto);
+        }
+        pooled_synced_rows_ = 0; // fresh fd does not have pooled rows written yet
+        swap_in_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++swap_in_count_;
+        return !failed();
+    }
+
+    // Read metadata blob directly from a parked Backing without touching the live hot pool or fd_.
+    bool read_backing_meta(const Backing& b, std::vector<uint8_t>& meta_out, std::string& err) {
+        if (!b.valid()) { err = "mflashkv: backing not valid"; return false; }
+        meta_out.resize((size_t) b.meta_bytes);
+        if (b.meta_bytes == 0) return true;
+        constexpr size_t kChunk = 1u << 20;
+        const size_t n_chunks = ((size_t) b.meta_bytes + kChunk - 1) / kChunk;
+        std::atomic<bool> ok{true};
+        parallel_for_io(n_chunks, [&](size_t ci, std::vector<uint8_t>& buf) {
+            const size_t off = ci * kChunk;
+            const size_t n = std::min(kChunk, (size_t) b.meta_bytes - off);
+            const size_t rlen = os_cache_ ? n : align4k_sz(n);
+            if (rlen == n) {
+                if (!pread_all_fd(b.fd, meta_out.data() + off, n, b.meta_off + off, false)) ok.store(false, std::memory_order_relaxed);
+            } else {
+                if (buf.size() < rlen) buf.resize(rlen);
+                if (!pread_all_fd(b.fd, buf.data(), rlen, b.meta_off + off, true)) { ok.store(false, std::memory_order_relaxed); return; }
+                std::memcpy(meta_out.data() + off, buf.data(), n);
+            }
+        });
+        if (!ok.load(std::memory_order_relaxed)) {
+            err = "mflashkv: failed to read backing metadata blob";
+            return false;
+        }
+        return true;
+    }
+
+    // Read a linear K/V part (0=k, 1=v, 2=ksc, 3=vsc) directly from a parked Backing without disturbing live state.
+    bool read_backing_part(const Backing& b, int qi, int part, size_t offset, void* dst, size_t n) {
+        if (!b.valid() || qi < 0 || qi >= n_qsa_ || qi >= (int) b.blk_on_disk.size() || part < 0 || part >= 4) return false;
+        if (n == 0) return true;
+        const size_t part_blk_len = part_len(part);
+        const size_t part_disk_off = part_off(part);
+        const size_t max_part_bytes = (size_t) n_logical_blks_ * part_blk_len;
+        if (offset > max_part_bytes || n > max_part_bytes - offset) return false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        const auto& disk = b.blk_on_disk[(size_t) qi];
+        const int b0 = (int) (offset / part_blk_len);
+        const int b1 = (int) ((offset + n - 1) / part_blk_len);
+        struct Run { int b0, nb; };
+        std::vector<Run> runs;
+        for (int blk = b0; blk <= b1; ++blk) {
+            const size_t blk_start = (size_t) blk * part_blk_len;
+            const size_t in_blk = (blk == b0) ? (offset - blk_start) : 0;
+            const size_t take = std::min(part_blk_len - in_blk, (offset + n) - (blk_start + in_blk));
+            const size_t dst_off = (blk_start + in_blk) - offset;
+            if (blk >= (int) disk.size() || !disk[(size_t) blk]) {
+                std::memset(out + dst_off, 0, take);
+                continue;
+            }
+            if (!runs.empty() && runs.back().b0 + runs.back().nb == blk && runs.back().nb < kSnapChunkBlks) {
+                ++runs.back().nb;
+            } else {
+                runs.push_back({blk, 1});
+            }
+        }
+        if (runs.empty()) return true;
+        std::atomic<bool> ok{true};
+        parallel_for_io(runs.size(), [&](size_t idx, std::vector<uint8_t>& slab) {
+            const Run r = runs[idx];
+            const size_t slab_b = (size_t) r.nb * blk_disk_bytes_;
+            if (slab.size() < slab_b) slab.resize(slab_b);
+            if (!pread_all_fd(b.fd, slab.data(), slab_b, disk_off(qi, r.b0), true)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            for (int i = 0; i < r.nb; ++i) {
+                const int blk = r.b0 + i;
+                const size_t blk_start = (size_t) blk * part_blk_len;
+                const size_t in_blk = (blk == b0) ? (offset - blk_start) : 0;
+                const size_t take = std::min(part_blk_len - in_blk, (offset + n) - (blk_start + in_blk));
+                const size_t dst_off = (blk_start + in_blk) - offset;
+                std::memcpy(out + dst_off, slab.data() + (size_t) i * blk_disk_bytes_ + part_disk_off + in_blk, take);
+            }
+        });
+        return ok.load(std::memory_order_relaxed);
+    }
+
+    // Read pooled indexer bytes directly from a parked Backing without disturbing live state.
+    bool read_backing_pooled(const Backing& b, int qi, size_t offset, void* dst, size_t n) const {
+        if (!b.valid() || qi < 0 || qi >= n_qsa_) return false;
+        if (n == 0) return true;
+        const size_t max_b = b.pooled_rows * b.pooled_row_bytes;
+        if (offset > max_b || n > max_b - offset) return false;
+        const uint64_t base_off = b.pooled_off + (uint64_t) qi * b.pooled_layer_stride + offset;
+        if (os_cache_) return pread_all_fd(b.fd, dst, n, base_off, true);
+        const uint64_t aligned_off = base_off & ~uint64_t(4095u);
+        const size_t lead = (size_t) (base_off - aligned_off);
+        const size_t rlen = align4k_sz(lead + n);
+        std::vector<uint8_t> tmp(rlen);
+        if (!pread_all_fd(b.fd, tmp.data(), rlen, aligned_off, true)) return false;
+        std::memcpy(dst, tmp.data() + lead, n);
+        return true;
     }
 
     // Sequentially warm the hot RAM pool right after a conversation snapshot restore (`reset_layer(qi, false)`):
@@ -826,11 +1285,14 @@ public:
         uint64_t read_runs, advised_bytes, disk_block;
         double pipe_overlap_ms;
         uint64_t pipe_waves;
+        double warm_restore_ms, snap_read_ms, snap_write_ms;
+        double swap_out_ms, swap_in_ms;
+        uint64_t swap_out_count, swap_in_count;
     };
 
     // Snapshot from the caller thread between batches (after run_jobs has joined).
     Stats stats() const {
-        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_, read_runs_, advised_bytes_, blk_disk_bytes_, pipe_overlap_ms_, pipe_waves_};
+        return {hits_, misses_, evicts_, flushes_.load(), read_bytes_.load(), write_bytes_.load(), resolve_ms_, read_runs_, advised_bytes_, blk_disk_bytes_, pipe_overlap_ms_, pipe_waves_, warm_restore_ms_, snap_read_ms_, snap_write_ms_, swap_out_ms_, swap_in_ms_, swap_out_count_, swap_in_count_};
     }
 
     void report(FILE* f) const {
@@ -844,11 +1306,14 @@ public:
                      (double) read_bytes_ / (1024.0 * 1024.0), (double) write_bytes_ / (1024.0 * 1024.0),
                      resolve_ms_);
         if (read_gap_ != kMaxReadGap || advise_ || blk_disk_bytes_ % 4096 != 0 || pipe_rows_ > 0 ||
-            warm_restore_ms_ > 0.0 || snap_read_ms_ > 0.0 || snap_write_ms_ > 0.0)
-            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms warm_restore=%.1f ms snap_rd=%.1f ms snap_wr=%.1f ms failed=%d\n",
+            warm_restore_ms_ > 0.0 || snap_read_ms_ > 0.0 || snap_write_ms_ > 0.0 ||
+            swap_out_count_ > 0 || swap_in_count_ > 0)
+            std::fprintf(f, "strata metal KV I/O: gap=%d block=%zu reads=%llu requested_blocks=%llu advised_bytes=%llu pipe=%d waves=%llu overlap=%.1f ms warm_restore=%.1f ms snap_rd=%.1f ms snap_wr=%.1f ms swap_out=%llu(%.1f ms) swap_in=%llu(%.1f ms) failed=%d\n",
                          read_gap_, blk_disk_bytes_, (unsigned long long) read_runs_, (unsigned long long) misses_,
                          (unsigned long long) advised_bytes_, pipe_rows_, (unsigned long long) pipe_waves_,
-                         pipe_overlap_ms_, warm_restore_ms_, snap_read_ms_, snap_write_ms_, (int) failed());
+                         pipe_overlap_ms_, warm_restore_ms_, snap_read_ms_, snap_write_ms_,
+                         (unsigned long long) swap_out_count_, swap_out_ms_,
+                         (unsigned long long) swap_in_count_, swap_in_ms_, (int) failed());
     }
 
 private:
@@ -1176,11 +1641,34 @@ private:
         return victim;
     }
 
-    bool pread_all(void* dst, size_t n, uint64_t off, bool sparse_tail = false) const {
+    static uint64_t align4k(uint64_t v) { return (v + 4095ull) & ~uint64_t(4095ull); }
+    static size_t align4k_sz(size_t v) { return (v + 4095u) & ~size_t(4095u); }
+
+    int open_backing_fd(std::string& err) {
+        const uint64_t id = ++next_backing_id_;
+        const std::string path = base_dir_ + "/strata-mflashkv-" + std::to_string((long long) getpid()) +
+                                 "-" + std::to_string((unsigned long long) id) + ".bin";
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            err = "mflashkv: failed to open backing file " + path;
+            return -1;
+        }
+        // Unlink immediately so disk space is always reclaimed even on SIGKILL/crash.
+        ::unlink(path.c_str());
+#ifdef F_NOCACHE
+        if (!os_cache_) ::fcntl(fd, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
+        ::fcntl(fd, F_RDAHEAD, 0);
+#endif
+        return fd;
+    }
+
+    static bool pread_all_fd(int fd, void* dst, size_t n, uint64_t off, bool sparse_tail = false) {
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
         while (done < n) {
-            const ssize_t r = ::pread(fd_, p + done, n - done, (off_t) (off + done));
+            const ssize_t r = ::pread(fd, p + done, n - done, (off_t) (off + done));
             if (r < 0 && errno == EINTR) continue;
             if (r < 0 || (r == 0 && !sparse_tail)) return false;
             if (r == 0) { std::memset(p + done, 0, n - done); return true; }
@@ -1189,16 +1677,24 @@ private:
         return true;
     }
 
-    bool pwrite_all(const void* src, size_t n, uint64_t off) const {
+    static bool pwrite_all_fd(int fd, const void* src, size_t n, uint64_t off) {
         const uint8_t* p = static_cast<const uint8_t*>(src);
         size_t done = 0;
         while (done < n) {
-            const ssize_t r = ::pwrite(fd_, p + done, n - done, (off_t) (off + done));
+            const ssize_t r = ::pwrite(fd, p + done, n - done, (off_t) (off + done));
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             done += (size_t) r;
         }
         return true;
+    }
+
+    bool pread_all(void* dst, size_t n, uint64_t off, bool sparse_tail = false) const {
+        return pread_all_fd(fd_, dst, n, off, sparse_tail);
+    }
+
+    bool pwrite_all(const void* src, size_t n, uint64_t off) const {
+        return pwrite_all_fd(fd_, src, n, off);
     }
 
     void exec_run(const IoRun& r, std::vector<uint8_t>& buf) {
@@ -1364,6 +1860,10 @@ private:
     bool advise_ = false;
     uint64_t read_runs_ = 0, advised_bytes_ = 0;
     bool reuse_ = false;
+    bool os_cache_ = false;
+    std::string base_dir_;
+    uint64_t next_backing_id_ = 0;
+    size_t pooled_synced_rows_ = 0;
     int fd_ = -1;
     int n_qsa_ = 0;
     int64_t max_cells_ = 0;
@@ -1405,6 +1905,10 @@ private:
     double warm_restore_ms_ = 0.0;
     double snap_read_ms_ = 0.0;
     double snap_write_ms_ = 0.0;
+    double swap_out_ms_ = 0.0;
+    double swap_in_ms_ = 0.0;
+    uint64_t swap_out_count_ = 0;
+    uint64_t swap_in_count_ = 0;
     uint64_t pipe_waves_ = 0;
 };
 

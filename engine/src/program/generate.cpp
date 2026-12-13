@@ -231,7 +231,35 @@ std::string draft_vocab_default();   // metal/src/engine/window.cpp: the package
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 void window_df2_cost(int64_t, int32_t, int&, double&, uint64_t&, bool);
 void window_stream_on_request_end(); // metal/src/engine/window.cpp: STRATA_METAL_DUMP_PROFILE / STRATA_METAL_STREAM_STATS
+bool window_metal_streaming();       // metal/src/engine/window.cpp: true when Metal ExpertStream handles routed experts
 int64_t window_adaptive_skip_pos();  // metal/src/engine/window.cpp: earliest pos where Phase-Adaptive Depth skipped pass 1..T-1
+bool window_kv_swap_enabled();
+size_t window_kv_swap_size();
+size_t window_kv_swap_clear();
+bool window_kv_swap_best(const std::vector<int64_t>& ids,
+                         const std::vector<strata::core::ConversationImageKey>& imgs,
+                         bool cvec, uint64_t loop_key,
+                         uint64_t& serial, int64_t& tokens, int64_t& entry_live_tokens, bool& live);
+bool window_kv_swap_park(const strata::core::ConversationView& view, const strata::core::ModelGeometry& g,
+                         const strata::core::SessionState& ss,
+                         const std::function<void(strata::core::SavedConversation&&,
+                                                  std::vector<strata::core::SessionKvSource>&&,
+                                                  uint64_t, const char*)>& on_evict_spill,
+                         std::vector<size_t>* dropped_superseded, std::string& err, double* ms_out);
+bool window_kv_swap_restore(uint64_t serial, int64_t restore_upto, bool restore_live, bool borrow_only,
+                            const strata::core::ModelGeometry& g, strata::core::SessionState& ss,
+                            const strata::core::ConversationView* outgoing_view,
+                            const std::function<void(strata::core::SavedConversation&&,
+                                                     std::vector<strata::core::SessionKvSource>&&,
+                                                     uint64_t, const char*)>& on_evict_spill,
+                            std::vector<int32_t>& live_out,
+                            std::vector<strata::core::ConversationImageKey>& imgs_out,
+                            std::vector<strata::core::ConversationCheckpoint>& checks_out,
+                            bool& cvec_out, uint64_t& loop_key_out, std::string& err, double* ms_out);
+void window_kv_swap_flush_to_spill(const strata::core::ModelGeometry& g, const strata::core::SessionState& ss,
+                                   const std::function<void(strata::core::SavedConversation&&,
+                                                            std::vector<strata::core::SessionKvSource>&&,
+                                                            uint64_t, const char*)>& on_spill);
 }
 #endif
 
@@ -14747,8 +14775,37 @@ int main(int argc, char** argv) {
                 spill_writer->wait_idle();
                 for (auto& d : spill_writer->take_done()) n += d.serial == 0 ? 1 : 0;   // (a written one is counted below)
             }
+#if defined(STRATA_GPU_METAL)
+            n += strata::metal_engine::window_kv_swap_clear();
+#endif
             return n + spill.clear();
         };
+#if defined(STRATA_GPU_METAL)
+        auto swap_spill_cb = [&](strata::core::SavedConversation&& meta,
+                                 std::vector<strata::core::SessionKvSource>&& sources,
+                                 uint64_t est, const char* why) {
+            if (!spill.enabled() || !spill_id) return;
+            const auto dropped = spill.drop_superseded(meta.live.ids, meta.live.imgs, meta.cvec, meta.loop_key);
+            for (const size_t dn : dropped)
+                std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
+                             dn, meta.live.ids.size());
+            std::string se;
+            const auto st0 = Clock::now();
+            uint64_t serial = 0;
+            if (!spill.put_streamed(meta, sources, est, *spill_id, se, &serial)) {
+                std::fprintf(stderr, "strata serve: conversation cache: SSD spill (%s) failed: %s\n", why, se.c_str());
+                return;
+            }
+            const double sms = std::chrono::duration<double, std::milli>(Clock::now() - st0).count();
+            if (const auto en = spill.find(serial)) {
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                spill_cost.saw_write(en->bytes, sms);
+            }
+            std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens directly to SSD (%s) in %.1f ms; "
+                                 "on SSD %zu, %llu MiB\n", meta.live.ids.size(), why, sms, spill.size(),
+                         (unsigned long long) (spill.bytes() >> 20));
+        };
+#endif
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
         struct ParkSource {
@@ -14852,8 +14909,16 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
-                // (never spilled, and a spilled one is deleted with its index file)
-                if (spill.enabled()) {
+                // (never spilled, and a spilled one is deleted with its index file).
+                // On Metal MFlashKV swap pool, defer dropping older on-disk .session files until a newer .session is written
+                // (eviction or clean shutdown) so crash recovery always preserves the last persisted checkpoint.
+#if defined(STRATA_GPU_METAL)
+                const bool defer_spill_drop = stages.empty() && o.batch == 0 && !use_mtp &&
+                                              strata::metal_engine::window_kv_swap_enabled();
+#else
+                constexpr bool defer_spill_drop = false;
+#endif
+                if (spill.enabled() && !defer_spill_drop) {
 #if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
                     const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key);
 #else
@@ -14900,6 +14965,24 @@ int main(int argc, char** argv) {
             const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec, src.loop_key};
 #else
             const strata::core::ConversationView view{src.ids, src.imgs, n_st > 0 ? cs.stage0 : checks, src.cvec};
+#endif
+#if defined(STRATA_GPU_METAL)
+            if (n_st == 0 && o.batch == 0 && !use_mtp && strata::metal_engine::window_kv_swap_enabled()) {
+                std::vector<size_t> sw_gone;
+                std::string swe;
+                double sw_ms = 0.0;
+                if (strata::metal_engine::window_kv_swap_park(view, g, src.session, swap_spill_cb, &sw_gone, swe, &sw_ms)) {
+                    for (const size_t dn : sw_gone)
+                        std::fprintf(stderr, "strata serve: conversation cache: dropped superseded MFlashKV swap %zu tokens (extended by %zu)\n",
+                                     dn, src.ids.size());
+                    std::fprintf(stderr, "strata serve: conversation cache: parked %zu tokens via MFlashKV zero-copy swap in %.1f ms; "
+                                         "swap_slots=%zu\n",
+                                 src.ids.size(), sw_ms, strata::metal_engine::window_kv_swap_size());
+                    return true;
+                }
+                std::fprintf(stderr, "strata serve: conversation cache: MFlashKV zero-copy park failed (%s); falling back\n",
+                             swe.c_str());
+            }
 #endif
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
@@ -20347,6 +20430,74 @@ int main(int argc, char** argv) {
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             bool streamed_from_ssd = false;
+#if defined(STRATA_GPU_METAL)
+            if (!from_ssd && stages.empty() && o.batch == 0 && !use_mtp && strata::metal_engine::window_kv_swap_enabled()) {
+                uint64_t sm_serial = 0;
+                int64_t sm_tokens = 0, sm_entry_live = 0;
+                bool sm_live = false;
+                if (strata::metal_engine::window_kv_swap_best(ids, req_imgs, want_cvec, want_loop_key,
+                                                              sm_serial, sm_tokens, sm_entry_live, sm_live)) {
+                    const int64_t spill_best_tok = (spill.enabled() && spill.size() > 0)
+                        ? spill.best(ids, req_imgs, want_cvec, want_loop_key).tokens : 0;
+                    if (sm_tokens > std::max({resume, slot_tokens, parked.tokens}) && sm_tokens >= spill_best_tok) {
+                        const bool borrow_only = !sm_live && sm_entry_live >= 16384 && sm_tokens * 2 < sm_entry_live;
+                        const size_t out_park_held = o.conversation_cache_park_gain > 0
+                            ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached, loop_key_cached) : 0;
+                        const bool out_park_worth = o.conversation_cache_park_gain <= 0 || out_park_held == 0 ||
+                                                    (int64_t) live.size() >= (int64_t) out_park_held + o.conversation_cache_park_gain;
+                        const bool out_worth = out_park_worth && live_ok && !live.empty() &&
+                                               conversations.wants((int64_t) live.size());
+                        if (out_worth)
+                            conversations.drop_superseded(live, live_imgs, checks, cvec_cached, nullptr, loop_key_cached);
+                        const strata::core::ConversationView out_view{live, live_imgs, checks, cvec_cached, loop_key_cached};
+                        std::vector<int32_t> new_live;
+                        std::vector<ImgKey> new_imgs;
+                        std::vector<ConvCheckpoint> new_checks;
+                        bool new_cvec = true;
+                        uint64_t new_loop_key = 0;
+                        std::string swe;
+                        double sw_ms = 0.0;
+                        if (strata::metal_engine::window_kv_swap_restore(
+                                sm_serial, sm_tokens, sm_live, borrow_only, g, ss,
+                                out_worth ? &out_view : nullptr, swap_spill_cb,
+                                new_live, new_imgs, new_checks, new_cvec, new_loop_key, swe, &sw_ms)) {
+                            from_ssd = true;
+                            streamed_from_ssd = true;
+                            std::fprintf(stderr, "strata serve: conversation cache: %s %lld tokens via MFlashKV zero-copy swap in %.1f ms "
+                                                 "(entry %lld tokens, %s%s); swap_slots=%zu\n",
+                                         borrow_only ? "borrowed" : "restored", (long long) sm_tokens, sw_ms,
+                                         (long long) sm_entry_live,
+                                         sm_live ? "live" : "prefix checkpoint",
+                                         out_worth ? ", parked outgoing" : "",
+                                         strata::metal_engine::window_kv_swap_size());
+                            if (sm_live) {
+                                live = std::move(new_live);
+                                live_imgs = std::move(new_imgs);
+                                checks = std::move(new_checks);
+                                resume = sm_tokens;
+                                from_live = true;
+                            } else {
+                                checks.clear();
+                                for (ConvCheckpoint& c : new_checks)
+                                    if ((int64_t) c.ids.size() <= sm_tokens && starts_with(c.ids, c.imgs))
+                                        checks.push_back(std::move(c));
+                                for (const ConvCheckpoint& c : checks)
+                                    if ((int64_t) c.ids.size() == sm_tokens) { live = c.ids; live_imgs = c.imgs; break; }
+                                resume = sm_tokens;
+                                from_live = false;
+                            }
+                            cvec_cached = new_cvec;
+                            loop_key_cached = new_loop_key;
+                            slot_source = -1;
+                            lent_slot = -1;
+                        } else {
+                            std::fprintf(stderr, "strata serve: conversation cache: MFlashKV zero-copy swap failed (%s); falling back\n",
+                                         swe.c_str());
+                        }
+                    }
+                }
+            }
+#endif
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
@@ -24948,7 +25099,12 @@ int main(int argc, char** argv) {
                              (unsigned long long)src.rotated_exchanges(),
                              (unsigned long long)src.avoided_exchange_copy_bytes());
             // CS-T: the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
-            if (srcp == &src) {
+#if defined(STRATA_GPU_METAL)
+            const bool hide_cuda_tier_stub = strata::metal_engine::window_metal_streaming();
+#else
+            constexpr bool hide_cuda_tier_stub = false;
+#endif
+            if (srcp == &src && !hide_cuda_tier_stub) {
                 std::fprintf(stderr, "strata serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                                      "%.1f MB read%s\n", (long long) req_hits, (long long) src.ram_reads(),
                              (long long) src.file_reads(), (double) src.file_read_bytes() / 1e6,
@@ -25080,6 +25236,24 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+#if defined(STRATA_GPU_METAL)
+        // Persist active live session + MFlashKV zero-copy swap pool entries into persistent .session files on clean QUIT/EOF.
+        if (spill.enabled() && spill.persistent() && spill_id && stages.empty() && o.batch == 0 && !use_mtp &&
+            strata::metal_engine::window_kv_swap_enabled()) {
+            if (live_ok && !live.empty() && conversations.wants((int64_t) live.size())) {
+                const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached};
+                strata::core::SavedConversation meta;
+                std::vector<strata::core::SessionKvSource> sources;
+                size_t est = 0;
+                std::string se;
+                if (strata::core::conversation_snapshot_bytes(view, ss, g, nullptr, est, se) &&
+                    strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, nullptr, se)) {
+                    swap_spill_cb(std::move(meta), std::move(sources), (uint64_t) est, "shutdown persist");
+                }
+            }
+            strata::metal_engine::window_kv_swap_flush_to_spill(g, ss, swap_spill_cb);
+        }
+#endif
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

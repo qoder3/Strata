@@ -1261,6 +1261,13 @@ void Window::loop_dyn_t2_report(FILE* f) const {
                  (long long) lp_->think_t2_wins, lp_->dyn_t2_ema_cos, lp_->dyn_t2_thresh);
 }
 
+void Window::loop_dyn_t2_counts(int64_t& dem, int64_t& tot, int64_t& mid) const {
+    if (!lp_) { dem = tot = mid = 0; return; }
+    dem = lp_->dyn_t2_wins_demoted;
+    tot = lp_->dyn_t2_wins_total;
+    mid = lp_->think_t2_wins;
+}
+
 bool Window::loop_diag_active() const { return lp_ != nullptr && lp_->diag; }
 
 void Window::loop_diag_route(std::vector<mtl::Dispatch>& ds, int l, int ntok) {

@@ -11,13 +11,14 @@ NCPUS="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 log() { printf '\033[1;36m[verify-metal]\033[0m %s\n' "$*"; }
 
 log "1/5 Building strata + Metal verification targets in $BUILD_DIR"
-cmake --build "$BUILD_DIR" --target strata moe_tile_grid_test mflash_kv_test df2_cost_test qsa_kv_bench runtime_hello cvec_parity molt_parity -j"$NCPUS"
+cmake --build "$BUILD_DIR" --target strata moe_tile_grid_test mflash_kv_test df2_cost_test qsa_kv_bench runtime_hello cvec_parity molt_parity phase4_parity -j"$NCPUS"
 
 log "2/5 Running C++ Metal unit & parity tests"
 "$BUILD_DIR/moe_tile_grid_test"
 "$BUILD_DIR/runtime_hello"
 "$BUILD_DIR/cvec_parity"
 "$BUILD_DIR/molt_parity"
+"$BUILD_DIR/phase4_parity"
 "$BUILD_DIR/qsa_kv_bench"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
 

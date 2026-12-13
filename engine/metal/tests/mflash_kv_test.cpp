@@ -1,6 +1,7 @@
 // Host-only MFlashKV regression. Check every component, including cold partial writes.
 #define STRATA_KV_TEST 1
 #include "engine/mflash_kv.h"
+#include "engine/mflash_swap.h"
 #include <stdexcept>
 
 namespace {
@@ -430,6 +431,230 @@ void test_parallel_snapshot_staging() {
     unsetenv("STRATA_METAL_KV_WARM_RESTORE");
     unsetenv("STRATA_METAL_KV_PACKED");
 }
+
+void test_zero_copy_swap(bool os_cache) {
+    constexpr int n_qsa = 2, max_cells = 16384, hot_cells = 8192;
+    constexpr size_t k_row = 32, v_row = 32, sc_row = 8, pooled_row = 256;
+    constexpr size_t pooled_cap = (size_t) (max_cells / MFlashKv::kBlk) + 4;
+    setenv("STRATA_METAL_KV_POLICY", "clock", 1);
+    setenv("STRATA_METAL_KV_SSD_CACHE", os_cache ? "1" : "0", 1);
+    setenv("STRATA_METAL_KV_PACKED", os_cache ? "1" : "0", 1);
+    setenv("STRATA_METAL_KV_WARM_RESTORE", "1", 1);
+
+    MFlashKv kv;
+    std::string err;
+    check(kv.init(n_qsa, max_cells, hot_cells, k_row, v_row, sc_row, "", err), "swap init");
+
+    std::vector<uint8_t> kq[n_qsa], vq[n_qsa], ksc[n_qsa], vsc[n_qsa], pooled[n_qsa];
+    const void* pooled_c[n_qsa];
+    void* pooled_m[n_qsa];
+    for (int qi = 0; qi < n_qsa; ++qi) {
+        kq[qi].assign((size_t) hot_cells * k_row, 0);
+        vq[qi].assign((size_t) hot_cells * v_row, 0);
+        ksc[qi].assign((size_t) hot_cells * sc_row, 0);
+        vsc[qi].assign((size_t) hot_cells * sc_row, 0);
+        pooled[qi].assign(pooled_cap * pooled_row, 0);
+        pooled_c[qi] = pooled[qi].data();
+        pooled_m[qi] = pooled[qi].data();
+        kv.bind_layer(qi, kq[qi].data(), vq[qi].data(), ksc[qi].data(), vsc[qi].data());
+    }
+
+    auto fill_conv = [&](int tag, int from_cell, int to_cell) {
+        std::vector<int32_t> wmap(64);
+        for (int qi = 0; qi < n_qsa; ++qi) {
+            for (int pos = from_cell; pos < to_cell; pos += 64) {
+                const int tn = std::min(64, to_cell - pos);
+                kv.prepare_write(qi, pos, tn, wmap.data());
+                for (int t = 0; t < tn; ++t) {
+                    const int c = pos + t, s = wmap[(size_t) t];
+                    const uint8_t b0 = (uint8_t) ((tag * 37 + qi * 13 + c * 7) & 0xFF);
+                    std::memset(kq[qi].data() + (size_t) s * k_row, (uint8_t) (b0 ^ 0x11), k_row);
+                    std::memset(vq[qi].data() + (size_t) s * v_row, (uint8_t) (b0 ^ 0x22), v_row);
+                    std::memset(ksc[qi].data() + (size_t) s * sc_row, (uint8_t) (b0 ^ 0x33), sc_row);
+                    std::memset(vsc[qi].data() + (size_t) s * sc_row, (uint8_t) (b0 ^ 0x44), sc_row);
+                }
+            }
+            const int r0 = from_cell / MFlashKv::kBlk;
+            const int r1 = to_cell / MFlashKv::kBlk + 2;
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t pb = (uint8_t) ((tag * 53 + qi * 19 + r * 11) & 0xFF);
+                std::memset(pooled[qi].data() + (size_t) r * pooled_row, pb, pooled_row);
+            }
+        }
+    };
+
+    auto verify_conv = [&](int tag, int n_cells) {
+        std::vector<uint8_t> rk((size_t) n_cells * k_row), rv((size_t) n_cells * v_row);
+        std::vector<uint8_t> rks((size_t) n_cells * sc_row), rvs((size_t) n_cells * sc_row);
+        for (int qi = 0; qi < n_qsa; ++qi) {
+            check(kv.snapshot_read(qi, 0, 0, rk.data(), rk.size()), "swap verify K");
+            check(kv.snapshot_read(qi, 1, 0, rv.data(), rv.size()), "swap verify V");
+            check(kv.snapshot_read(qi, 2, 0, rks.data(), rks.size()), "swap verify Ksc");
+            check(kv.snapshot_read(qi, 3, 0, rvs.data(), rvs.size()), "swap verify Vsc");
+            for (int c = 0; c < n_cells; ++c) {
+                const uint8_t b0 = (uint8_t) ((tag * 37 + qi * 13 + c * 7) & 0xFF);
+                check(rk[(size_t) c * k_row] == (uint8_t) (b0 ^ 0x11), "K byte mismatch");
+                check(rv[(size_t) c * v_row] == (uint8_t) (b0 ^ 0x22), "V byte mismatch");
+                check(rks[(size_t) c * sc_row] == (uint8_t) (b0 ^ 0x33), "Ksc byte mismatch");
+                check(rvs[(size_t) c * sc_row] == (uint8_t) (b0 ^ 0x44), "Vsc byte mismatch");
+            }
+            const int n_rows = n_cells / MFlashKv::kBlk;
+            for (int r = 0; r < n_rows; ++r) {
+                const uint8_t pb = (uint8_t) ((tag * 53 + qi * 19 + r * 11) & 0xFF);
+                check(pooled[qi][(size_t) r * pooled_row] == pb &&
+                      pooled[qi][(size_t) r * pooled_row + pooled_row - 1] == pb, "pooled mismatch");
+            }
+        }
+    };
+
+    auto make_meta = [](int tag, int n_cells, int ckpt_at) {
+        strata::core::SavedConversation m;
+        m.geometry.fill(tag);
+        m.layer_lo = 0;
+        m.layer_hi = 40;
+        m.cvec = true;
+#if defined(STRATA_WITH_LOOP) || defined(STRATA_GPU_METAL)
+        m.loop_key = 42;
+#endif
+        m.live.ids.resize((size_t) n_cells);
+        for (int i = 0; i < n_cells; ++i) m.live.ids[(size_t) i] = tag * 100000 + i;
+        m.live.gdn.assign(64, (uint8_t) (tag + 1));
+        m.live.ple.assign(32, (uint8_t) (tag + 2));
+        m.live.tails.assign(16, (uint8_t) (tag + 3));
+        m.live.dead.assign(16, (uint8_t) (tag + 4));
+        m.live.block_pos.assign(8, 0);
+        if (ckpt_at > 0 && ckpt_at < n_cells) {
+            strata::core::ConversationCheckpoint ck;
+            ck.ids.assign(m.live.ids.begin(), m.live.ids.begin() + ckpt_at);
+            ck.gdn.assign(64, (uint8_t) (tag + 9));
+            ck.ple.assign(32, (uint8_t) (tag + 10));
+            ck.tails.assign(16, (uint8_t) (tag + 11));
+            ck.dead.assign(16, (uint8_t) (tag + 12));
+            ck.block_pos.assign(8, 0);
+            m.checkpoints.push_back(std::move(ck));
+        }
+        return m;
+    };
+
+    // 1. Populate conversation A (2100 cells > hot_cells? Let's use 9000 cells to force cold blocks on SSD!)
+    const int nA = 9000, nB = 9400;
+    fill_conv(1, 0, nA);
+    auto metaA = make_meta(1, nA, 1026);
+    std::vector<uint8_t> blobA;
+    strata::metal_engine::serialize_swap_meta(metaA, blobA);
+    MFlashKv::Backing backA;
+    check(kv.detach_backing(backA, nA, pooled_c, pooled_row, (size_t) (nA / MFlashKv::kBlk) + 2,
+                            blobA.data(), blobA.size(), true, err), "detach A");
+    check(backA.valid() && backA.pooled_synced_rows == (size_t) (nA / MFlashKv::kBlk), "backA valid");
+
+    // 2. Populate conversation B (9400 cells) on fresh backing
+    fill_conv(2, 0, nB);
+    auto metaB = make_meta(2, nB, 512);
+    std::vector<uint8_t> blobB;
+    strata::metal_engine::serialize_swap_meta(metaB, blobB);
+    MFlashKv::Backing backB;
+    check(kv.detach_backing(backB, nB, pooled_c, pooled_row, (size_t) (nB / MFlashKv::kBlk) + 2,
+                            blobB.data(), blobB.size(), false, err), "detach B");
+
+    // 3. Read directly from parked backB while attaching backA (verify read_backing_* doesn't disturb live state!)
+    std::vector<uint8_t> got_blobA;
+    check(kv.attach_backing(std::move(backA), nA, pooled_m, pooled_row, pooled_cap, got_blobA, true, err), "attach A");
+    strata::core::SavedConversation decA;
+    check(strata::metal_engine::deserialize_swap_meta(got_blobA.data(), got_blobA.size(), decA, err), "deser A");
+    check(decA.live.ids == metaA.live.ids && decA.live.gdn == metaA.live.gdn &&
+          decA.checkpoints.size() == 1 && decA.checkpoints[0].ids.size() == 1026, "metaA parity");
+    verify_conv(1, nA);
+
+    // Direct parked read on backB (for Tier-2 eviction/shutdown spill) while A is live
+    std::vector<uint8_t> b_k_sample(k_row * 8), b_p_sample(pooled_row * 2), b_meta;
+    check(kv.read_backing_part(backB, 1, 0, (size_t) 500 * k_row, b_k_sample.data(), b_k_sample.size()), "read_backing_part B");
+    check(kv.read_backing_pooled(backB, 1, (size_t) 200 * pooled_row, b_p_sample.data(), b_p_sample.size()), "read_backing_pooled B");
+    check(kv.read_backing_meta(backB, b_meta, err) && b_meta == blobB, "read_backing_meta B");
+    check(b_k_sample[0] == (uint8_t) (((2 * 37 + 1 * 13 + 500 * 7) & 0xFF) ^ 0x11), "read_backing_part B data");
+    check(b_p_sample[0] == (uint8_t) ((2 * 53 + 1 * 19 + 200 * 11) & 0xFF), "read_backing_pooled B data");
+    verify_conv(1, nA); // Live A untouched!
+
+    // 4. Grow A by +256 cells (incremental pooled delta write!), detach, then rewind A to non-block-aligned 1026!
+    fill_conv(1, nA, nA + 256);
+    auto metaA2 = make_meta(1, nA + 256, 1026);
+    strata::metal_engine::serialize_swap_meta(metaA2, blobA);
+    check(kv.detach_backing(backA, nA + 256, pooled_c, pooled_row, (size_t) ((nA + 256) / MFlashKv::kBlk) + 2,
+                            blobA.data(), blobA.size(), false, err), "detach A grown");
+    // Re-attach full A2 to check incremental delta pooled rows + grown KV
+    check(kv.attach_backing(std::move(backA), nA + 256, pooled_m, pooled_row, pooled_cap, got_blobA, true, err), "attach A2");
+    verify_conv(1, nA + 256);
+
+    // Detach A2 and partial-rewind attach to 1026 tokens
+    check(kv.detach_backing(backA, nA + 256, pooled_c, pooled_row, (size_t) ((nA + 256) / MFlashKv::kBlk) + 2,
+                            blobA.data(), blobA.size(), false, err), "detach A2 for rewind");
+    check(kv.attach_backing(std::move(backA), 1026, pooled_m, pooled_row, pooled_cap, got_blobA, true, err), "rewind attach 1026");
+    verify_conv(1, 1026);
+
+    // 5. Non-destructive borrow of 512 tokens from backB; verify backB stays intact and restorable whole!
+    std::vector<uint8_t> got_borrow;
+    check(kv.borrow_backing_prefix(backB, 512, pooled_m, pooled_row, pooled_cap, got_borrow, err), "borrow B 512");
+    check(got_borrow == blobB, "borrow meta B");
+    verify_conv(2, 512);
+    check(kv.attach_backing(std::move(backB), nB, pooled_m, pooled_row, pooled_cap, got_borrow, true, err), "attach B full after borrow");
+    verify_conv(2, nB);
+
+    kv.close();
+    unsetenv("STRATA_METAL_KV_SSD_CACHE");
+    unsetenv("STRATA_METAL_KV_PACKED");
+    unsetenv("STRATA_METAL_KV_WARM_RESTORE");
+}
+
+void test_swap_pool_policy() {
+    using strata::metal_engine::MFlashSwapPool;
+    MFlashSwapPool pool;
+    std::string err;
+    setenv("STRATA_METAL_KV_SWAP_SLOTS", "9", 1);
+    check(!pool.configure_from_env(err), "reject slots > 8");
+    setenv("STRATA_METAL_KV_SWAP_SLOTS", "bad", 1);
+    check(!pool.configure_from_env(err), "reject non-int slots");
+    setenv("STRATA_METAL_KV_SWAP_SLOTS", "3", 1);
+    check(pool.configure_from_env(err) && pool.max_slots() == 3, "valid slots=3");
+    unsetenv("STRATA_METAL_KV_SWAP_SLOTS");
+
+    auto mk = [](int tag, size_t n_tok) {
+        MFlashSwapPool::Entry e;
+        e.live_key.ids.resize(n_tok);
+        for (size_t i = 0; i < n_tok; ++i) e.live_key.ids[i] = tag * 1000000 + (int32_t) i;
+        e.cvec = true;
+        e.loop_key = 7;
+        e.backing.fd = ::open("/dev/null", O_RDONLY);
+        check(e.backing.fd >= 0, "open /dev/null");
+        return e;
+    };
+
+    // Park 2 large sessions (>= 8192) and 3 short side-requests (< 8192): short requests must evict each other,
+    // leaving BOTH large sessions protected in the pool!
+    const uint64_t sA = pool.put(mk(1, 12000));
+    const uint64_t sB = pool.put(mk(2, 16000));
+    const uint64_t sC1 = pool.put(mk(3, 1024));
+    check(pool.size() == 3, "3 entries");
+    std::optional<MFlashSwapPool::Entry> ev;
+    const uint64_t sC2 = pool.put(mk(4, 1500), nullptr, &ev);
+    check(ev.has_value() && ev->serial == sC1, "side-request C1 evicted instead of large A/B");
+    check(pool.find(sA) != nullptr && pool.find(sB) != nullptr && pool.find(sC2) != nullptr, "A and B protected");
+
+    // Superseding A (12000 -> 14000 with same prefix) drops old A without evicting B or C2!
+    auto eA2 = mk(1, 14000);
+    std::vector<size_t> gone;
+    ev.reset();
+    const uint64_t sA2 = pool.put(std::move(eA2), &gone, &ev);
+    check(gone.size() == 1 && gone[0] == 12000 && !ev.has_value() && pool.size() == 3, "superseded A cleanly");
+
+    // Prefix match returns A2 (14000) for a 14001-token continuation prompt.
+    std::vector<int64_t> prompt(14001);
+    for (size_t i = 0; i < 14000; ++i) prompt[i] = 1000000 + (int64_t) i;
+    prompt[14000] = 999999;
+    const auto m = pool.best(prompt, {}, true, 7);
+    check(m.serial == sA2 && m.tokens == 14000 && m.live, "best match A2");
+    check(pool.best(prompt, {}, true, 99).tokens == 0, "loop_key isolation");
+    check(pool.best(prompt, {}, false, 7).tokens == 0, "cvec isolation");
+    check(pool.clear() == 3 && pool.size() == 0, "clear closes all fds");
+}
 }  // namespace
 
 int main() {
@@ -483,5 +708,8 @@ int main() {
     test_pin_epoch();
     test_warm_range();
     test_parallel_snapshot_staging();
+    test_zero_copy_swap(false);
+    test_zero_copy_swap(true);
+    test_swap_pool_policy();
     std::puts("MFlashKV host parity PASS");
 }
