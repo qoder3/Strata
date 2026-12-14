@@ -431,9 +431,10 @@ private:
         }
         return &it->second;
     }
-    void push(std::vector<mtl::Dispatch>& ds, mtl::Dispatch d) {
+    void push(std::vector<mtl::Dispatch>& ds, mtl::Dispatch d, bool keep_xt = false) {
         d.barrier = !nb_;
         nb_ = false;
+        if (!keep_xt) xt_valid_ = false;
         // timing only (WRONG answers): STRATA_METAL_SKIP=a,b,... runs the dispatches whose pipeline name contains one
         // of the words as empty grids (the marginal cost of a kernel class by leaving it out)
         static const std::vector<std::string> skip = [] {
@@ -456,6 +457,7 @@ private:
     struct GemvPlan {
         bool use_mma = false;
         bool use_mma_2r = false;
+        bool use_mma_xt = false;
         int mma_sg = 4;
         int dmma = 0;
         bool f16 = false;
@@ -464,6 +466,7 @@ private:
     };
     GemvPlan plan_gemv(const gguf::Tensor& t, int x_n, int ntok) const;
     uint32_t gemv_xmask(const gguf::Tensor& t, int x_n, int ntok) const;
+    void ensure_xt(std::vector<mtl::Dispatch>& ds, const Act& x, int n_in, int ntok);
     void gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y, size_t y_stride,
               int ntok, size_t y_off = 0, const mtl::Buffer* wb = nullptr);
     void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n, uint32_t xmask = 0xFFu);
@@ -638,6 +641,10 @@ private:
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     bool tk_split_now_ = false;   // decode QSA selection uses qsa_topk_part + qsa_topk_merge (keyed in wcache_)
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
+    mtl::Buffer xt_;    // Phase 4e: pre-transposed device half xt[n_in][8] (<= 64-96 KB, L1/L2 resident) for zero-TG-barrier MMA
+    bool xt_valid_ = false;
+    void* xt_ptr_ = nullptr;
+    int xt_n_ = 0, xt_ntok_ = 0;
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
@@ -1684,6 +1691,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     };
     XA_ = act(N); XF_ = act(N); XY_ = act(G_ZV); XQ_ = act(G_QOUT); XH_ = act(NFF); XE_ = act(N);
     if (metal_f16()) h16_ = A(2 * (size_t) MAXT * TOPK * NFF);
+    xt_ = A(2 * (size_t) MAXT * std::max({N, G_ZV, G_QOUT, NFF}));
     {   // Gyro (native_experts.txt v5 + hadamard.txt): the rotation's signs and the rotated gate/up input
         const auto& hs = strata::kernels::cpu::hadamard_spec();
         had_on_ = hs.any();
@@ -2056,13 +2064,46 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
     GemvPlan pl{};
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
-    // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16+tiles, 2=mma32+tiles, 3=tiles only)
-    // Thresholds calibrated head-to-head on Apple M4 Pro against SROA gemv16 (mma_parity --fast):
-    //   Q4_K 2048x8192 N=8: mma16_2r (sg=4) 117 us < g16 141 us; Q5_K N=8: mma16 (sg=4) 140 us < g16 157 us;
-    //   Q6_K lm_head N=8: mma16_2r (sg=2) 4740 us < g16 5326 us; Q6_K 4096x2048 N=8: mma16 90.7 us < g16 92.5 us;
-    //   IQ4_XS (L=1,R=1 -> 111 us) and Q8_0 512x2048 (L=8,R=2 -> 11.2 us) stay on SROA gemv16 (faster than MMA).
+    // Opt-in dense MMA + M4 tile tuning (STRATA_METAL_DENSE_MMA: 0=off, 1=mma16_xt+tiles, 2=mma32+tiles, 3=tiles only)
+    // Thresholds calibrated head-to-head on Apple M4 Pro via interleaved N=2..8 sweep (mma_parity --crossover):
+    //   Phase 4e zero-TG-barrier xt1/xt2 (pre-transposed L1/L2 xt[n_in][8], 0 extra RAM, 256-superblock vectorized decode):
+    //     lm_head Q6_K (2048x248320): N=2..4 g16 L4R2 (1795-2090 us, 200-233 GB/s); N>=5 xt2_2 (2596-2642 us, 158-161 GB/s, 1.41x vs g16, 1.79x vs old mma2r)
+    //     gdn_qkv/q (2048x8192): N>=5 IQ4_XS xt2_2 (72-75 us), Q4_K xt1_4 (77-78 us), Q5_K xt1_2 (80-83 us, 143 GB/s, 1.69x vs g16)
+    //     gdn_gate  (2048x4096): N>=5 IQ4_XS xt2_2 (38.8 us), Q4_K/Q5_K xt1_4 (45.4 us, 127 GB/s, 1.58x vs g16)
+    //     gdn_out   (4096x2048): N>=5 IQ4_XS/Q4_K/Q5_K xt1_2 (42.3-46.0 us, 1.54-1.59x vs g16); N>=6 Q6_K xt1_2 (60.3 us, 1.31x vs g16)
+    //     shexp_d   (512x2048):  N>=6 Q8_0 xt1_2 (9.25 us, 120 GB/s, 1.19x vs g16)
     const int dmma = metal_dense_mma();
     pl.dmma = dmma;
+    if (dmma == 1 && x_n == n_in && (n_in % 256 == 0) && ntok >= 5 && ntok <= MAXT) {
+        if (ty == ref::Q6_K && n_out >= 32768) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = true; pl.mma_sg = 2;
+            return pl;
+        }
+        if (ty == ref::IQ4_XS && n_out >= 4096) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = true; pl.mma_sg = 2;
+            return pl;
+        }
+        if (ty == ref::Q4_K && n_out >= 4096) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = false; pl.mma_sg = 4;
+            return pl;
+        }
+        if (ty == ref::Q5_K && n_out >= 4096) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = false; pl.mma_sg = (n_out >= 8192) ? 2 : 4;
+            return pl;
+        }
+        if (n_in == 4096 && n_out == 2048 && (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K)) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = false; pl.mma_sg = 2;
+            return pl;
+        }
+        if (n_in == 4096 && n_out == 2048 && ty == ref::Q6_K && ntok >= 6) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = false; pl.mma_sg = 2;
+            return pl;
+        }
+        if (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0 && ntok >= 6) {
+            pl.use_mma = true; pl.use_mma_xt = true; pl.use_mma_2r = false; pl.mma_sg = 2;
+            return pl;
+        }
+    }
     if ((dmma == 1 || dmma == 2) && x_n == n_in && (n_in % 128 == 0) && ntok >= 6 && ntok <= MAXT) {
         pl.use_mma =
             (n_out >= 4096 && ty == ref::Q4_K) ||
@@ -2095,23 +2136,51 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
         if (ty == ref::Q5_K && n_in == 2560 && n_out >= 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q5_K && n_in == 6144) { L = 2; Rr = 1; S = 4; K = 1; }
         else if (ty == ref::Q8_0 && n_in == 640) { L = 4; Rr = 2; S = 4; K = 1; }
-    } else if (dmma != 0 && ntok >= 3 && !gyro_dense_) {
-        if (n_out >= 4096) {
-            if (ty == ref::IQ4_XS) { L = 1; Rr = 1; }
-            else if (ntok <= 5) {
-                if (ty == ref::Q4_K || ty == ref::Q5_K || ty == ref::Q6_K) { L = 2; Rr = 1; }
-            } else {
-                if (ty == ref::Q6_K) { L = 4; Rr = 2; }
-                else if (ty == ref::Q4_K || ty == ref::Q5_K) { L = 8; Rr = 2; }
+    } else if (dmma != 0 && ntok >= 2 && !gyro_dense_) {
+        if (n_out >= 32768 && ty == ref::Q6_K) {
+            if (ntok <= 4) { L = 4; Rr = 2; }
+            else { L = 2; Rr = 1; }
+        } else if (n_out >= 8192) {
+            if (ty == ref::IQ4_XS) {
+                if (ntok == 2) { L = 8; Rr = 2; }
+                else { L = 1; Rr = 1; }
+            } else if (ty == ref::Q4_K) {
+                if (ntok == 2) { L = 8; Rr = 2; }
+                else if (ntok == 3) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
+            } else if (ty == ref::Q5_K) {
+                if (ntok == 2) { L = 8; Rr = 2; }
+                else if (ntok <= 4) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
+            } else if (ty == ref::Q6_K) {
+                if (ntok <= 4) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
+            }
+        } else if (n_out >= 4096) {
+            if (ty == ref::IQ4_XS) {
+                if (ntok == 2) { L = 8; Rr = 2; }
+                else if (ntok == 3) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
+            } else if (ty == ref::Q4_K || ty == ref::Q5_K) {
+                if (ntok <= 4) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
+            } else if (ty == ref::Q6_K) {
+                if (ntok <= 4) { L = 4; Rr = 2; }
+                else { L = 2; Rr = 1; }
             }
         } else if (n_in == 4096 && n_out == 2048) {
             if (ty == ref::IQ4_XS || ty == ref::Q4_K || ty == ref::Q5_K) { L = 8; Rr = 2; }
-            else if (ty == ref::Q6_K) { L = 16; Rr = 2; }
+            else if (ty == ref::Q6_K) {
+                if (ntok == 2) { L = 16; Rr = 1; }
+                else { L = 8; Rr = 2; }
+            }
         } else if (n_in == 2048 && n_out == 512 && ty == ref::Q8_0) {
             if (ntok >= 6) { L = 16; Rr = 1; }
             else { L = 32; Rr = 2; }
         } else if (n_in == 512 && n_out >= 2048 && ty == ref::Q8_0) {
-            L = 8; Rr = 2;
+            if (ntok == 2) { L = 16; Rr = 1; }
+            else if (ntok <= 5) { L = 8; Rr = 2; }
+            else { L = 2; Rr = 1; }
         }
     } else if (dense_tiles && f16_enc_ && x_n == n_in && ntok >= 2) {
         if (ty == ref::Q5_K || ty == ref::Q4_K) {
@@ -2126,7 +2195,8 @@ Window::GemvPlan Window::plan_gemv(const gguf::Tensor& t, int x_n, int ntok) con
             else if (n_in <= 2560 && n_out >= 4096) { L = 4; Rr = 2; S = 4; K = 1; }
             else if (n_in == 4096 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
         } else if (ty == ref::Q6_K) {
-            if (n_in <= 4096 && n_out >= 2048) { L = 16; Rr = 2; S = 4; K = 1; }
+            if (n_out >= 32768 && ntok <= 4) { L = 4; Rr = 2; S = 4; K = 1; }
+            else if (n_in <= 4096 && n_out >= 2048) { L = 16; Rr = 2; S = 4; K = 1; }
         } else if (ty == ref::Q8_0) {
             if (n_in == 512 && n_out >= 2048) { L = 8; Rr = 2; S = 4; K = 1; }
             else if (n_in == 2048 && n_out == 512) { L = 32; Rr = 2; S = 4; K = 1; }
@@ -2161,6 +2231,25 @@ uint32_t Window::gemv_xmask(const gguf::Tensor& t, int x_n, int ntok) const {
     return 0u;
 }
 
+void Window::ensure_xt(std::vector<mtl::Dispatch>& ds, const Act& x, int n_in, int ntok) {
+    if (ds.empty()) xt_valid_ = false;
+    if (xt_valid_ && xt_ptr_ == x.b.ptr && xt_n_ == n_in && xt_ntok_ == ntok) return;
+    struct XtoXtArgs { uint32_t n_in, x_stride; };
+    XtoXtArgs xa{(uint32_t) n_in, (uint32_t) n_in};
+    mtl::Dispatch dx;
+    dx.p = P(lib_, "x_to_xt_f16", mtl::Constants().i(4, ntok), "x_to_xt_f16#" + std::to_string(ntok));
+    dx.args = {mtl::Arg::B(x.b, 0), mtl::Arg::B(xt_), mtl::Arg::V(xa)};
+    dx.tg[0] = 256;
+    dx.grid[0] = (n_in + 255) / 256;
+    // Consumes any pending nb_ (safe: x.b is already ready) and leaves nb_ = false so the
+    // immediately following gemv_mma16_xt* waits on a memory barrier after x_to_xt_f16.
+    push(ds, dx, false);
+    xt_valid_ = true;
+    xt_ptr_ = x.b.ptr;
+    xt_n_ = n_in;
+    xt_ntok_ = ntok;
+}
+
 void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y,
                   size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
@@ -2169,18 +2258,25 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     if (pl.use_mma) {
         const int sg = pl.mma_sg;
         const int rpt = (pl.use_mma_2r ? 16 : 8) * sg;
-        const std::string pfx = pl.use_mma_2r ? (pl.dmma == 2 ? "gemv_mma32_2r_" : "gemv_mma16_2r_")
-                                              : (pl.dmma == 2 ? "gemv_mma32_" : "gemv_mma16_");
-        const std::string fn = pfx + std::to_string(ty) + "_" + std::to_string(sg);
-        const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
         struct MmaArgs { uint32_t n_in, n_out, row_bytes, x_stride, y_stride; };
         MmaArgs ma{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(ty, n_in), (uint32_t) n_in, (uint32_t) y_stride};
         mtl::Dispatch d;
-        d.p = p;
-        d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(x.b, 0), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
+        if (pl.use_mma_xt) {
+            ensure_xt(ds, x, n_in, ntok);
+            const std::string pfx = pl.use_mma_2r ? "gemv_mma16_xt2_" : "gemv_mma16_xt1_";
+            const std::string fn = pfx + std::to_string(ty) + "_" + std::to_string(sg);
+            d.p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
+            d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(xt_), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
+        } else {
+            const std::string pfx = pl.use_mma_2r ? (pl.dmma == 2 ? "gemv_mma32_2r_" : "gemv_mma16_2r_")
+                                                  : (pl.dmma == 2 ? "gemv_mma32_" : "gemv_mma16_");
+            const std::string fn = pfx + std::to_string(ty) + "_" + std::to_string(sg);
+            d.p = P(lib_, fn, mtl::Constants().i(4, ntok), fn + "#" + std::to_string(ntok));
+            d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset), mtl::Arg::B(x.b, 0), mtl::Arg::B(y, y_off), mtl::Arg::V(ma)};
+        }
         d.grid[0] = (n_out + rpt - 1) / rpt;
         d.tg[0] = 32 * sg;
-        push(ds, d);
+        push(ds, d, /*keep_xt=*/y.ptr != xt_ptr_);
         return;
     }
     const int L = pl.L, Rr = pl.Rr, S = pl.S, K = pl.K, k16 = pl.k16;
@@ -2198,7 +2294,7 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     const int rpt = (S / K) * (32 / L) * Rr;
     d.grid[0] = (n_out + rpt - 1) / rpt;
     d.tg[0] = S * 32;
-    push(ds, d);
+    push(ds, d, /*keep_xt=*/y.ptr != xt_ptr_);
 }
 
 void Window::xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n, uint32_t xmask) {

@@ -731,3 +731,397 @@ MM2R_SET(T_F32) MM2R_SET(T_BF16) MM2R_SET(T_Q8_0) MM2R_SET(T_IQ4_XS) MM2R_SET(T_
 #ifdef STRATA_METAL_F16
 template [[host_name("shexp_gu_swiglu_q8_f16")]] kernel decltype(shexp_gu_swiglu_q8_f16<16, 4>) shexp_gu_swiglu_q8_f16<16, 4>;
 #endif
+
+// ---- Phase 4e: 256-Superblock Vectorized Dual-Tile simdgroup_matrix GEMV (0 extra RAM, M4 Pro ALU fix) ------------
+// Combines the strengths of MmaChunk (4 lanes/row vectorized loads + half4 TG stores) with 256-superblock staging:
+//   1. Stages xt[256][8] ALREADY TRANSPOSED once per 256-element superblock (zero transposed=true on B loads,
+//      2x-4x fewer threadgroup_barriers).
+//   2. Loads superblock headers (d, dm, scales[12], Q5_K qh[8B], IQ4_XS sh/sl) ONCE per 256 elements per lane
+//      instead of 4x-8x redundantly.
+//   3. Vectorized uchar4->half4 bit-unpacking (cuts Q5_K/Q6_K/Q4_K unpack ALU 4x-7x) + packed_ushort4 on Q6_K/Q8_0.
+//   4. Dual-w8 NR_TILE=2 decodes 16 rows into w8_0 & w8_1 before a SINGLE simdgroup_barrier, then shares 1 B tile
+//      register across C0 and C1 (2x fewer barriers, 2x MLP, zero B[8] register pressure).
+
+static inline void scale_min_k4_u3(int j, uint s0, uint s1, uint s2, thread float& sc, thread float& mn) {
+    if (j < 4) {
+        sc = float((s0 >> (8 * j)) & 63u);
+        mn = float((s1 >> (8 * j)) & 63u);
+    } else {
+        const int k = j - 4;
+        const uint q0 = (s0 >> (8 * k)) & 0xFFu;
+        const uint q4 = (s1 >> (8 * k)) & 0xFFu;
+        const uint q8 = (s2 >> (8 * k)) & 0xFFu;
+        sc = float((q8 & 0xFu) | ((q0 >> 6) << 4));
+        mn = float((q8 >> 4) | ((q4 >> 6) << 4));
+    }
+}
+
+template <int F> struct MmaSb;
+
+template <> struct MmaSb<T_Q4_K> {
+    enum { CHUNK = 64, WSTRIDE = 72 };
+    struct State {
+        device const uchar* b;
+        uint4 hdr;
+        float d, dm;
+    };
+    struct Raw { uint2 v2; };
+    static inline State load_sb(device const uchar* W, int row0, int n_out, uint row_bytes, int k0, ushort lane) {
+        const int rr = min(row0 + int(lane >> 2), n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 144ul;
+        const uint4 hdr = uint4(*(device const packed_uint4*)b);
+        return State{b, hdr, float(as_type<half>(ushort(hdr.x))), float(as_type<half>(ushort(hdr.x >> 16)))};
+    }
+    static inline Raw fetch_chunk(thread const State& st, int c, ushort lane) {
+        return Raw{uint2(*(device const packed_uint2*)(st.b + 16 + 32 * c + 8 * int(lane & 3)))};
+    }
+    static inline void unpack_chunk(thread const State& st, thread const Raw& raw, int c,
+                                    threadgroup half* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3);
+        float s1, m1, s2, m2;
+        scale_min_k4_u3(2 * c, st.hdr.y, st.hdr.z, st.hdr.w, s1, m1);
+        scale_min_k4_u3(2 * c + 1, st.hdr.y, st.hdr.z, st.hdr.w, s2, m2);
+        const half d1 = half(st.d * s1), mm1 = half(-st.dm * m1);
+        const half d2 = half(st.d * s2), mm2 = half(-st.dm * m2);
+        threadgroup half* o0 = w8 + r * WSTRIDE + 8 * sub;
+        threadgroup half* o1 = o0 + 32;
+        *(threadgroup half4*)(o0)     = fma(half4(as_type<uchar4>(raw.v2.x & 0x0F0F0F0Fu)), d1, mm1);
+        *(threadgroup half4*)(o0 + 4) = fma(half4(as_type<uchar4>(raw.v2.y & 0x0F0F0F0Fu)), d1, mm1);
+        *(threadgroup half4*)(o1)     = fma(half4(as_type<uchar4>((raw.v2.x >> 4) & 0x0F0F0F0Fu)), d2, mm2);
+        *(threadgroup half4*)(o1 + 4) = fma(half4(as_type<uchar4>((raw.v2.y >> 4) & 0x0F0F0F0Fu)), d2, mm2);
+    }
+    static inline void decode_chunk(thread const State& st, int c, threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const Raw raw = fetch_chunk(st, c, lane);
+        unpack_chunk(st, raw, c, w8, lane, tab);
+    }
+};
+
+template <> struct MmaSb<T_Q5_K> {
+    enum { CHUNK = 64, WSTRIDE = 72 };
+    struct State {
+        device const uchar* b;
+        uint4 hdr;
+        uint2 vh;
+        float d, dm;
+    };
+    struct Raw { uint2 vl; };
+    static inline State load_sb(device const uchar* W, int row0, int n_out, uint row_bytes, int k0, ushort lane) {
+        const int rr = min(row0 + int(lane >> 2), n_out - 1);
+        const int sub = int(lane & 3);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 176ul;
+        const uint4 hdr = uint4(*(device const packed_uint4*)b);
+        const uint2 vh  = uint2(*(device const packed_uint2*)(b + 16 + 8 * sub));
+        return State{b, hdr, vh, float(as_type<half>(ushort(hdr.x))), float(as_type<half>(ushort(hdr.x >> 16)))};
+    }
+    static inline Raw fetch_chunk(thread const State& st, int c, ushort lane) {
+        return Raw{uint2(*(device const packed_uint2*)(st.b + 48 + 32 * c + 8 * int(lane & 3)))};
+    }
+    static inline void unpack_chunk(thread const State& st, thread const Raw& raw, int c,
+                                    threadgroup half* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3);
+        float s1, m1, s2, m2;
+        scale_min_k4_u3(2 * c, st.hdr.y, st.hdr.z, st.hdr.w, s1, m1);
+        scale_min_k4_u3(2 * c + 1, st.hdr.y, st.hdr.z, st.hdr.w, s2, m2);
+        const half d1 = half(st.d * s1), mm1 = half(-st.dm * m1);
+        const half d2 = half(st.d * s2), mm2 = half(-st.dm * m2);
+        const uint s1b = uint(2 * c), s2b = uint(2 * c + 1);
+        const uint q0x = (raw.vl.x & 0x0F0F0F0Fu) | (((st.vh.x >> s1b) & 0x01010101u) << 4);
+        const uint q0y = (raw.vl.y & 0x0F0F0F0Fu) | (((st.vh.y >> s1b) & 0x01010101u) << 4);
+        const uint q1x = ((raw.vl.x >> 4) & 0x0F0F0F0Fu) | (((st.vh.x >> s2b) & 0x01010101u) << 4);
+        const uint q1y = ((raw.vl.y >> 4) & 0x0F0F0F0Fu) | (((st.vh.y >> s2b) & 0x01010101u) << 4);
+        threadgroup half* o0 = w8 + r * WSTRIDE + 8 * sub;
+        threadgroup half* o1 = o0 + 32;
+        *(threadgroup half4*)(o0)     = fma(half4(as_type<uchar4>(q0x)), d1, mm1);
+        *(threadgroup half4*)(o0 + 4) = fma(half4(as_type<uchar4>(q0y)), d1, mm1);
+        *(threadgroup half4*)(o1)     = fma(half4(as_type<uchar4>(q1x)), d2, mm2);
+        *(threadgroup half4*)(o1 + 4) = fma(half4(as_type<uchar4>(q1y)), d2, mm2);
+    }
+    static inline void decode_chunk(thread const State& st, int c, threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const Raw raw = fetch_chunk(st, c, lane);
+        unpack_chunk(st, raw, c, w8, lane, tab);
+    }
+};
+
+template <> struct MmaSb<T_IQ4_XS> {
+    enum { CHUNK = 64, WSTRIDE = 72 };
+    struct State {
+        device const uchar* b;
+        float d;
+        uint sh, sl;
+    };
+    struct Raw { uint2 qv; };
+    static inline State load_sb(device const uchar* W, int row0, int n_out, uint row_bytes, int k0, ushort lane) {
+        const int rr = min(row0 + int(lane >> 2), n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 136ul;
+        const uint2 hdr = uint2(*(device const packed_uint2*)b);
+        return State{b, float(as_type<half>(ushort(hdr.x))), hdr.x >> 16, hdr.y};
+    }
+    static inline Raw fetch_chunk(thread const State& st, int c, ushort lane) {
+        return Raw{uint2(*(device const packed_uint2*)(st.b + 8 + 32 * c + 8 * int(lane & 3)))};
+    }
+    static inline void unpack_chunk(thread const State& st, thread const Raw& raw, int c,
+                                    threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const int r = int(lane >> 2), sub = int(lane & 3);
+        const int u_hi = sub >> 1, h8 = sub & 1;
+        const uint ui = uint(2 * c + u_hi);
+        const int ls = int((st.sl >> (4 * ui)) & 15u) | int(((st.sh >> (2 * ui)) & 3u) << 4);
+        const half s = half(st.d * float(ls - 32));
+        const half2 a0 = as_type<half2>(tab[raw.qv.x & 255u]);
+        const half2 a1 = as_type<half2>(tab[(raw.qv.x >> 8) & 255u]);
+        const half2 a2 = as_type<half2>(tab[(raw.qv.x >> 16) & 255u]);
+        const half2 a3 = as_type<half2>(tab[raw.qv.x >> 24]);
+        const half2 b0 = as_type<half2>(tab[raw.qv.y & 255u]);
+        const half2 b1 = as_type<half2>(tab[(raw.qv.y >> 8) & 255u]);
+        const half2 b2 = as_type<half2>(tab[(raw.qv.y >> 16) & 255u]);
+        const half2 b3 = as_type<half2>(tab[raw.qv.y >> 24]);
+        threadgroup half* wd = w8 + r * WSTRIDE + 32 * u_hi + 8 * h8;
+        *(threadgroup half4*)(wd)      = half4(a0.x, a1.x, a2.x, a3.x) * s;
+        *(threadgroup half4*)(wd + 4)  = half4(b0.x, b1.x, b2.x, b3.x) * s;
+        *(threadgroup half4*)(wd + 16) = half4(a0.y, a1.y, a2.y, a3.y) * s;
+        *(threadgroup half4*)(wd + 20) = half4(b0.y, b1.y, b2.y, b3.y) * s;
+    }
+    static inline void decode_chunk(thread const State& st, int c, threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const Raw raw = fetch_chunk(st, c, lane);
+        unpack_chunk(st, raw, c, w8, lane, tab);
+    }
+};
+
+template <> struct MmaSb<T_Q6_K> {
+    enum { CHUNK = 128, WSTRIDE = 136 };
+    struct State {
+        device const uchar* b;
+        float d;
+    };
+    struct Raw {
+        ushort4 ql0, ql1, qh0, qh1;
+        char sc1, sc2;
+    };
+    static inline State load_sb(device const uchar* W, int row0, int n_out, uint row_bytes, int k0, ushort lane) {
+        const int rr = min(row0 + int(lane >> 2), n_out - 1);
+        device const uchar* b = W + ulong(rr) * row_bytes + ulong(k0 >> 8) * 210ul;
+        return State{b, rdh(b + 208)};
+    }
+    static inline Raw fetch_chunk(thread const State& st, int n, ushort lane) {
+        const int sub = int(lane & 3), m = sub >> 1, p = sub & 1;
+        device const char* sc = (device const char*)(st.b + 192);
+        device const packed_ushort4* qlp = (device const packed_ushort4*)(st.b + 64 * n + 32 * p + 16 * m);
+        device const packed_ushort4* qhp = (device const packed_ushort4*)(st.b + 128 + 32 * n + 16 * m);
+        return Raw{ushort4(qlp[0]), ushort4(qlp[1]), ushort4(qhp[0]), ushort4(qhp[1]),
+                   sc[8 * n + m + 2 * p], sc[8 * n + m + 2 * p + 4]};
+    }
+    static inline void unpack_chunk(thread const State& st, thread const Raw& raw, int,
+                                    threadgroup half* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3), m = sub >> 1, p = sub & 1;
+        const float f1 = st.d * float(raw.sc1), f2 = st.d * float(raw.sc2);
+        const half ds1 = half(f1), mds1 = half(-32.0f * f1);
+        const half ds2 = half(f2), mds2 = half(-32.0f * f2);
+        threadgroup half* o0 = w8 + r * WSTRIDE + 32 * p + 16 * m;
+        threadgroup half* o1 = o0 + 64;
+        const uint sh1 = uint(2 * p), sh2 = uint(2 * p + 4);
+        const ushort4 qls[2] = {raw.ql0, raw.ql1};
+        const ushort4 qhs[2] = {raw.qh0, raw.qh1};
+        #pragma unroll
+        for (int v = 0; v < 2; ++v) {
+            const ushort4 ql4 = qls[v], qh4 = qhs[v];
+            const uint vl0 = as_type<uint>(ushort2(ql4.x, ql4.y));
+            const uint vh0 = as_type<uint>(ushort2(qh4.x, qh4.y));
+            const uint q00 = (vl0 & 0x0F0F0F0Fu) | (((vh0 >> sh1) & 0x03030303u) << 4);
+            const uint q10 = ((vl0 >> 4) & 0x0F0F0F0Fu) | (((vh0 >> sh2) & 0x03030303u) << 4);
+            *(threadgroup half4*)(o0 + 8 * v)     = fma(half4(as_type<uchar4>(q00)), ds1, mds1);
+            *(threadgroup half4*)(o1 + 8 * v)     = fma(half4(as_type<uchar4>(q10)), ds2, mds2);
+            const uint vl1 = as_type<uint>(ushort2(ql4.z, ql4.w));
+            const uint vh1 = as_type<uint>(ushort2(qh4.z, qh4.w));
+            const uint q01 = (vl1 & 0x0F0F0F0Fu) | (((vh1 >> sh1) & 0x03030303u) << 4);
+            const uint q11 = ((vl1 >> 4) & 0x0F0F0F0Fu) | (((vh1 >> sh2) & 0x03030303u) << 4);
+            *(threadgroup half4*)(o0 + 8 * v + 4) = fma(half4(as_type<uchar4>(q01)), ds1, mds1);
+            *(threadgroup half4*)(o1 + 8 * v + 4) = fma(half4(as_type<uchar4>(q11)), ds2, mds2);
+        }
+    }
+    static inline void decode_chunk(thread const State& st, int n, threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const Raw raw = fetch_chunk(st, n, lane);
+        unpack_chunk(st, raw, n, w8, lane, tab);
+    }
+};
+
+template <> struct MmaSb<T_Q8_0> {
+    enum { CHUNK = 64, WSTRIDE = 72 };
+    struct State {
+        device const uchar* b;
+    };
+    struct Raw {
+        ushort4 v0, v1;
+        half d0, d1;
+    };
+    static inline State load_sb(device const uchar* W, int row0, int n_out, uint row_bytes, int k0, ushort lane) {
+        const int rr = min(row0 + int(lane >> 2), n_out - 1);
+        return State{W + ulong(rr) * row_bytes + ulong(k0 >> 5) * 34ul};
+    }
+    static inline Raw fetch_chunk(thread const State& st, int c, ushort lane) {
+        const int sub = int(lane & 3);
+        device const uchar* b0 = st.b + ulong(2 * c) * 34ul;
+        device const uchar* b1 = b0 + 34ul;
+        return Raw{ushort4(*(device const packed_ushort4*)(b0 + 2 + 8 * sub)),
+                   ushort4(*(device const packed_ushort4*)(b1 + 2 + 8 * sub)),
+                   *(device const half*)b0, *(device const half*)b1};
+    }
+    static inline void unpack_chunk(thread const State&, thread const Raw& raw, int,
+                                    threadgroup half* w8, ushort lane, threadgroup const uint*) {
+        const int r = int(lane >> 2), sub = int(lane & 3);
+        threadgroup half* wd = w8 + r * WSTRIDE + 8 * sub;
+        *(threadgroup half4*)(wd)      = half4(as_type<char4>(ushort2(raw.v0.x, raw.v0.y))) * raw.d0;
+        *(threadgroup half4*)(wd + 4)  = half4(as_type<char4>(ushort2(raw.v0.z, raw.v0.w))) * raw.d0;
+        *(threadgroup half4*)(wd + 32) = half4(as_type<char4>(ushort2(raw.v1.x, raw.v1.y))) * raw.d1;
+        *(threadgroup half4*)(wd + 36) = half4(as_type<char4>(ushort2(raw.v1.z, raw.v1.w))) * raw.d1;
+    }
+    static inline void decode_chunk(thread const State& st, int c, threadgroup half* w8, ushort lane, threadgroup const uint* tab) {
+        const Raw raw = fetch_chunk(st, c, lane);
+        unpack_chunk(st, raw, c, w8, lane, tab);
+    }
+};
+
+// ---- Phase 4e-xt: Zero-TG-barrier MMA reading pre-transposed device half xt[n_in][8] (L1/L2 resident) --------------
+// Eliminates xt[256*8] TG staging (frees 4 KB TG/TG) and ALL threadgroup_barriers inside the K loop!
+// xt1: double-buffered w8[2] + register-prefetched DRAM/MMA overlap (1 simdgroup_barrier/chunk).
+// xt2: dual-row NR_TILE=2 (16 rows/SG, 1 B load per 2 MMAs, lowest register footprint for Q6_K lm_head).
+struct XtoXtArgs {
+    uint n_in;
+    uint x_stride;
+};
+kernel void x_to_xt_f16(device const float* x [[buffer(0)]], device half* xt [[buffer(1)]],
+                        constant XtoXtArgs& a [[buffer(2)]], uint k [[thread_position_in_grid]]) {
+    if (k >= a.n_in) return;
+    half v[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) v[t] = (t < MMA_NTOK) ? half(x[ulong(t) * a.x_stride + k]) : 0.0h;
+    device half4* dst = (device half4*)(xt + ulong(k) * 8ul);
+    dst[0] = half4(v[0], v[1], v[2], v[3]);
+    dst[1] = half4(v[4], v[5], v[6], v[7]);
+}
+
+template <int F, int SG>
+kernel void gemv_mma_xt1(device const uchar* W [[buffer(0)]], device const half* xt_dev [[buffer(1)]],
+                         device float* y [[buffer(2)]], constant MmaArgs& a [[buffer(3)]],
+                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int CHUNK = MmaSb<F>::CHUNK;
+    constexpr int NCHUNK = 256 / CHUNK;
+    constexpr int WSTRIDE = MmaSb<F>::WSTRIDE;
+    threadgroup half wt[SG][2][8 * WSTRIDE];
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int row0 = (int(tg.x) * SG + int(sg)) * 8;
+    const int n_out = int(a.n_out);
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    typename MmaSb<F>::State st = MmaSb<F>::load_sb(W, row0, n_out, a.row_bytes, 0, lane);
+    MmaSb<F>::decode_chunk(st, 0, wt[sg][0], lane, tab);
+    int buf = 0;
+    for (int k0 = 0; k0 < int(a.n_in); k0 += 256) {
+        #pragma unroll
+        for (int c = 0; c < NCHUNK; ++c) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half* w_cur = wt[sg][buf];
+            threadgroup half* w_nxt = wt[sg][buf ^ 1];
+            device const half* x_cur = xt_dev + ulong(k0 + c * CHUNK) * 8ul;
+            // Issue next chunk's device loads BEFORE running MMAs to overlap DRAM latency with matrix ops
+            typename MmaSb<F>::Raw r_nxt;
+            typename MmaSb<F>::State st_nxt = st;
+            const bool has_next_c = (c + 1 < NCHUNK);
+            const bool has_next_k = (!has_next_c && (k0 + 256 < int(a.n_in)));
+            if (has_next_c) {
+                r_nxt = MmaSb<F>::fetch_chunk(st, c + 1, lane);
+            } else if (has_next_k) {
+                st_nxt = MmaSb<F>::load_sb(W, row0, n_out, a.row_bytes, k0 + 256, lane);
+                r_nxt = MmaSb<F>::fetch_chunk(st_nxt, 0, lane);
+            }
+            #pragma unroll
+            for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+                simdgroup_half8x8 A, B;
+                simdgroup_load(A, w_cur + k8, WSTRIDE);
+                simdgroup_load(B, x_cur + k8 * 8, 8);
+                simdgroup_multiply_accumulate(C, A, B, C);
+            }
+            if (has_next_c) {
+                MmaSb<F>::unpack_chunk(st, r_nxt, c + 1, w_nxt, lane, tab);
+            } else if (has_next_k) {
+                st = st_nxt;
+                MmaSb<F>::unpack_chunk(st, r_nxt, 0, w_nxt, lane, tab);
+            }
+            buf ^= 1;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* cs = (threadgroup float*)wt[sg][0];
+    simdgroup_store(C, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < 64; e += 32) {
+        const int r = e >> 3, t = e & 7;
+        if (t < MMA_NTOK && row0 + r < n_out) y[t * int(a.y_stride) + row0 + r] = cs[e];
+    }
+}
+
+template <int F, int SG>
+kernel void gemv_mma_xt2(device const uchar* W [[buffer(0)]], device const half* xt_dev [[buffer(1)]],
+                         device float* y [[buffer(2)]], constant MmaArgs& a [[buffer(3)]],
+                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int CHUNK = MmaSb<F>::CHUNK;
+    constexpr int NCHUNK = 256 / CHUNK;
+    constexpr int WSTRIDE = MmaSb<F>::WSTRIDE;
+    threadgroup half wt[SG][2][8 * WSTRIDE];
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int row0 = (int(tg.x) * SG + int(sg)) * 16;
+    const int n_out = int(a.n_out);
+    simdgroup_float8x8 C0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup half* w8_0 = wt[sg][0];
+    threadgroup half* w8_1 = wt[sg][1];
+    for (int k0 = 0; k0 < int(a.n_in); k0 += 256) {
+        const typename MmaSb<F>::State s0 = MmaSb<F>::load_sb(W, row0, n_out, a.row_bytes, k0, lane);
+        const typename MmaSb<F>::State s1 = MmaSb<F>::load_sb(W, row0 + 8, n_out, a.row_bytes, k0, lane);
+        #pragma unroll
+        for (int c = 0; c < NCHUNK; ++c) {
+            MmaSb<F>::decode_chunk(s0, c, w8_0, lane, tab);
+            MmaSb<F>::decode_chunk(s1, c, w8_1, lane, tab);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            device const half* x_cur = xt_dev + ulong(k0 + c * CHUNK) * 8ul;
+            #pragma unroll
+            for (int k8 = 0; k8 < CHUNK; k8 += 8) {
+                simdgroup_half8x8 B, A0, A1;
+                simdgroup_load(B, x_cur + k8 * 8, 8);
+                simdgroup_load(A0, w8_0 + k8, WSTRIDE);
+                simdgroup_multiply_accumulate(C0, A0, B, C0);
+                simdgroup_load(A1, w8_1 + k8, WSTRIDE);
+                simdgroup_multiply_accumulate(C1, A1, B, C1);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup float* cs = (threadgroup float*)w8_0;
+    simdgroup_store(C0, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < 64; e += 32) {
+        const int r = e >> 3, t = e & 7;
+        if (t < MMA_NTOK && row0 + r < n_out) y[t * int(a.y_stride) + row0 + r] = cs[e];
+    }
+    if (row0 + 8 < n_out) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(C1, cs, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = int(lane); e < 64; e += 32) {
+            const int r = e >> 3, t = e & 7;
+            if (t < MMA_NTOK && row0 + 8 + r < n_out) y[t * int(a.y_stride) + row0 + 8 + r] = cs[e];
+        }
+    }
+}
+
+#define MMXT1_(F, S) template [[host_name("gemv_mma16_xt1_" #F "_" #S)]] kernel decltype(gemv_mma_xt1<F, S>) gemv_mma_xt1<F, S>;
+#define MMXT2_(F, S) template [[host_name("gemv_mma16_xt2_" #F "_" #S)]] kernel decltype(gemv_mma_xt2<F, S>) gemv_mma_xt2<F, S>;
+#define MMXT_SET(F) MMXT1_(F, 2) MMXT1_(F, 4) MMXT2_(F, 2) MMXT2_(F, 4)
+MMXT_SET(T_Q8_0) MMXT_SET(T_IQ4_XS) MMXT_SET(T_Q4_K) MMXT_SET(T_Q5_K) MMXT_SET(T_Q6_K)
